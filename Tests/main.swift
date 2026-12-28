@@ -132,6 +132,7 @@ final class MockCountryStore: CountryCacheStore {
     var bytes: Data
     var writes = 0
     var failNextWrite = false
+    var failNextLock = false
     init(_ bytes: Data) { self.bytes = bytes }
     func exists() -> Bool { present }
     func isLocked() -> Bool { locked }
@@ -143,6 +144,10 @@ final class MockCountryStore: CountryCacheStore {
             throw AppError("injected countryd write failure")
         }
         bytes = data
+        if failNextLock {
+            failNextLock = false
+            throw AppError("injected lock failure after replacing the file")
+        }
         locked = lock
     }
 }
@@ -194,6 +199,17 @@ func sampleCountryCacheData(extraNote: String? = nil, unrelatedDate: Date? = nil
     return archiver.encodedData
 }
 
+test("A failed lock after the file was replaced keeps the backup, and it restores") {
+    let original = sampleCountryCacheData()
+    let store = MockCountryStore(original), backups = MockRawBackups()
+    let engine = CountryCacheEngine(store, backups)
+    store.failNextLock = true
+    expectFailure { _ = try engine.apply(countryCode: "US") }
+    expect(store.bytes != original, "file was replaced")
+    expect(backups.files[CountryCacheEngine.backupName] == original, "backup kept")
+    expect(try engine.restore() == "country_restored" && store.bytes == original, "original restored")
+}
+
 test("CountryCodePatcher inspects and patches real binary NSKeyedArchiver countryd plists") {
     let original = sampleCountryCacheData(unrelatedDate: Date(timeIntervalSinceReferenceDate: 42))
     let inspected = CountryCodePatcher.inspect(data: original)
@@ -227,6 +243,60 @@ test("CountryCodePatcher inspects and patches real binary NSKeyedArchiver countr
     for bad in ["", "U", "USA", "12", "U1", "cn!"] {
         expectFailure { _ = try CountryCodePatcher.patch(data: original, to: bad) }
     }
+}
+
+/// macOS 15 layout: Wi-Fi countries are plain strings that no estimate has to reference.
+func plainListCacheData(estimate: String?, wifi: [String]) -> Data {
+    func uid(_ n: Int) -> [String: Any] { ["CF$UID": n] }
+    var objects: [Any] = ["$null", [String: Any](), ["NS.objects": wifi.indices.map { uid(3 + $0) }]]
+    objects += wifi as [Any]
+    var root: [String: Any] = ["LocalCountryCodesWiFiAPs": uid(2), "LocalCountryCodesLocation": uid(0), "CombinedEstimate": uid(0)]
+    if let estimate {
+        let next = objects.count
+        objects += [estimate, ["CountryCode": uid(next)], ["NS.objects": [uid(next + 1)]]] as [Any]
+        root["CombinedEstimate"] = uid(next + 2)
+    }
+    objects[1] = root
+    let archive: [String: Any] = ["$archiver": "NSKeyedArchiver", "$version": 100000, "$top": ["root": uid(1)], "$objects": objects]
+    return try! PropertyListSerialization.data(fromPropertyList: archive, format: .xml, options: 0)
+}
+
+test("The binary property list macOS writes is patched like the XML form") {
+    let xml = plainListCacheData(estimate: "CN", wifi: ["CN", "US"])
+    let object = try! PropertyListSerialization.propertyList(from: xml, options: [], format: nil)
+    let binary = try! PropertyListSerialization.data(fromPropertyList: object, format: .binary, options: 0)
+    expect(binary.starts(with: Data("bplist".utf8)), "binary fixture")
+    let (patched, _) = try! CountryCodePatcher.patch(data: binary, to: "JP")
+    let after = CountryCodePatcher.inspect(data: patched)
+    expect(Set(after?.combined ?? []) == ["JP"] && Set(after?.wifi ?? []) == ["JP"], "all countries replaced")
+}
+
+test("A failed first write leaves no stale country backup") {
+    let store = MockCountryStore(plainListCacheData(estimate: "CN", wifi: ["CN"]))
+    let backups = MockRawBackups()
+    store.failNextWrite = true
+    expectFailure { _ = try CountryCacheEngine(store, backups).apply(countryCode: "US") }
+    expect(try! backups.loadRaw(CountryCacheEngine.backupName) == nil, "unused backup removed")
+    _ = try! CountryCacheEngine(store, backups).apply(countryCode: "US")
+    store.failNextWrite = true
+    expectFailure { _ = try CountryCacheEngine(store, backups).apply(countryCode: "JP") }
+    expect(try! backups.loadRaw(CountryCacheEngine.backupName) != nil, "the original backup survives later failures")
+}
+
+test("Patching replaces every nearby Wi-Fi country, not only the one behind the estimate") {
+    let mixed = plainListCacheData(estimate: "US", wifi: ["US", "CN"])
+    let before = CountryCodePatcher.inspect(data: mixed)
+    expect(before?.combined == ["US"] && before?.wifi == ["US", "CN"], "plain Wi-Fi list is read")
+    let after = CountryCodePatcher.inspect(data: try CountryCodePatcher.patch(data: mixed, to: "JP").data)
+    expect(after?.combined == ["JP"] && after?.wifi == ["JP", "JP"], "no other country is left in the Wi-Fi list")
+    expect(after?.allCountryCodes.allSatisfy { $0 == "JP" } == true, "verification covers the Wi-Fi list")
+}
+
+test("A cache without any country leaves no backup behind when patching fails") {
+    let store = MockCountryStore(plainListCacheData(estimate: nil, wifi: []))
+    let backups = MockRawBackups()
+    expectFailure { _ = try CountryCacheEngine(store, backups).apply(countryCode: "US") }
+    expect(store.writes == 0 && backups.files.isEmpty, "nothing written and no stale backup")
 }
 
 test("CountryCacheEngine preserves original backup, patches current schema on disk, and restores safely") {
@@ -392,6 +462,195 @@ test("HelperCoordinator decouples location & countryd restore and honors keep/re
         p.data = simulated(8, 9)
         expectFailure { _ = try HelperCoordinator.runRestore(locationEngine: locEngine, countryEngine: cEngine) }
     }
+}
+
+final class MockLocationService: LocationServiceControl {
+    var ids: Set<String> = ["10"], next: Set<String> = ["20"]
+    var steps: [String] = [], failing: String?
+    var onRestart: () -> Void = {}
+    private func step(_ name: String) throws {
+        steps.append(name)
+        if name == failing { throw AppError("injected | \(name)\nfailure") }
+    }
+    func processIDs() throws -> Set<String> { ids }
+    func reloadSettingsCache() throws { try step("cache") }
+    func terminate(_ old: Set<String>) throws { try step("restart"); ids = next; onRestart() }
+    func announceChange() throws { try step("announce") }
+}
+
+test("The location service is refreshed in order and confirmed by a new process") {
+    let p = MockPreferences(), service = MockLocationService()
+    p.data = simulated(1, 2)
+    expect(LocationServiceRefresh.run(service, preferences: p, wait: { _ in }) == "service_refreshed", "refreshed")
+    expect(service.steps == ["cache", "restart", "announce"], "settings cache first, notice last")
+    expect(p.writes == 0, "written settings are left alone")
+}
+
+test("A location service that cannot be refreshed asks for a restart and keeps the settings") {
+    for failing in ["cache", "restart", "announce"] {
+        let p = MockPreferences(), service = MockLocationService()
+        p.data = simulated(1, 2)
+        service.failing = failing
+        let result = LocationServiceRefresh.run(service, preferences: p, wait: { _ in })
+        expect(result.hasPrefix("service_pending:") && !result.dropFirst(16).contains("|") && !result.contains("\n"), "\(failing) reported on one line")
+        expect(equivalent(p.data, simulated(1, 2)) && p.writes == 0, "settings kept")
+    }
+    let stopped = MockLocationService()
+    stopped.ids = []
+    expect(LocationServiceRefresh.run(stopped, preferences: MockPreferences(), wait: { _ in }).hasPrefix("service_pending:"), "not running")
+    expect(stopped.steps.isEmpty, "nothing is stopped when there is no service")
+}
+
+test("An old, missing or half-replaced location process is not taken for a refresh") {
+    for next: Set<String> in [["10"], [], ["10", "20"]] {
+        let service = MockLocationService()
+        service.next = next
+        var waited: TimeInterval = 0
+        let result = LocationServiceRefresh.run(service, preferences: MockPreferences(), timeout: 2, wait: { waited += $0 })
+        expect(result.hasPrefix("service_pending:") && waited < 4, "times out")
+    }
+}
+
+test("Settings that did not survive the refresh are not reported as active") {
+    let p = MockPreferences(), service = MockLocationService()
+    p.data = simulated(1, 2)
+    service.onRestart = { p.data = emptySnapshot() }
+    expect(LocationServiceRefresh.run(service, preferences: p, wait: { _ in }).hasPrefix("service_pending:"), "mismatch noticed")
+}
+
+test("An unreadable country file is reported instead of being replaced by the older backup") {
+    let original = sampleCountryCacheData()
+    let store = MockCountryStore(original), backups = MockRawBackups()
+    let engine = CountryCacheEngine(store, backups)
+    _ = try engine.apply(countryCode: "US")
+    let newer = Data("a newer format".utf8), writes = store.writes
+    store.bytes = newer
+    expectFailure { _ = try engine.apply(countryCode: "JP") }
+    expect(store.bytes == newer && store.writes == writes, "file untouched")
+    expect(backups.files[CountryCacheEngine.backupName] == original, "backup kept")
+}
+
+test("Restoring only the country code does not claim the location was restored") {
+    let (_, _, locEngine) = fixtures()
+    let cEngine = CountryCacheEngine(MockCountryStore(sampleCountryCacheData()), MockRawBackups())
+    _ = try cEngine.apply(countryCode: "US")
+    expect(try HelperCoordinator.runRestore(locationEngine: locEngine, countryEngine: cEngine) == "nothing|country_restored", "says so")
+}
+
+test("Only the expected system program may be stopped") {
+    let own = String(getpid())
+    expectFailure { try SystemService(path: "/usr/libexec/locationd", user: "_locationd").terminate([own]) }
+    expect(SystemService.executablePath(own)?.isEmpty == false && SystemService.executablePath("1") == nil && SystemService.executablePath("x") == nil, "paths")
+}
+
+test("Coordinates are written with every digit") {
+    expect(try preferenceArguments(Pref(kind: "float", value: "139.7671234567")) == ["<real>139.7671234567</real>"], "full number")
+    expect(try preferenceArguments(Pref(kind: "integer", value: "3")) == ["-int", "3"], "other kinds unchanged")
+    for bad in ["1</real><string>x", "nan", ""] { expectFailure { _ = try preferenceArguments(Pref(kind: "float", value: bad)) } }
+}
+
+test("Country and location services are refreshed only when their settings changed") {
+    func run(_ result: String, _ change: (MockLocationService, MockLocationService) -> Void = { _, _ in }) -> (String, [String], [String]) {
+        let country = MockLocationService(), location = MockLocationService()
+        change(country, location)
+        let p = MockPreferences()
+        p.data = result.hasPrefix("applied") ? simulated(1, 2) : emptySnapshot()
+        let text = HelperCoordinator.refreshServices(after: result, target: p.data, country: country, location: location, preferences: p, wait: { _ in })
+        return (text, country.steps, location.steps)
+    }
+    let both = run("applied|country_applied:US")
+    expect(both.0 == "applied|country_applied:US|country_refreshed|service_refreshed" && both.1 == ["restart"], "both")
+    let gps = run("applied")
+    expect(gps.0 == "applied|service_refreshed" && gps.1.isEmpty, "location only")
+    let country = run("nothing|country_restored")
+    expect(country.0 == "nothing|country_restored|country_refreshed" && country.2.isEmpty, "country only")
+    let none = run("nothing")
+    expect(none.0 == "nothing" && none.1.isEmpty && none.2.isEmpty, "nothing changed")
+    let failed = run("applied|country_error:x")
+    expect(failed.0 == "applied|country_error:x|service_refreshed" && failed.1.isEmpty, "failed country change")
+    expect(run("applied|country_applied:US") { c, _ in c.failing = "restart" }.0.contains("|country_pending:"), "refused")
+    expect(run("applied|country_applied:US") { c, _ in c.next = c.ids }.0.contains("|country_pending:"), "still running")
+    let idle = run("applied|country_applied:US") { c, _ in c.ids = [] }
+    expect(idle.0.contains("|country_refreshed|") && idle.1.isEmpty, "not running")
+}
+
+test("Settings that the system puts back are written again, and never called successful") {
+    func run(_ result: String, _ wanted: Snapshot, comesBack times: Int) -> (String, MockPreferences, MockBackups) {
+        let p = MockPreferences(), b = MockBackups(), location = MockLocationService()
+        p.data = wanted
+        b.files["original.json"] = emptySnapshot()
+        var left = times
+        location.onRestart = {
+            location.next = ["\(100 + left)"]
+            if left > 0 { left -= 1; p.data = simulated(1, 2) }
+        }
+        let text = HelperCoordinator.refreshServices(
+            after: result, target: wanted, country: MockLocationService(), location: location, preferences: p, backups: b, wait: { _ in }
+        )
+        return (text, p, b)
+    }
+    let normal = run("restored|country_restored", emptySnapshot(), comesBack: 0)
+    expect(normal.0 == "restored|country_restored|country_refreshed|service_refreshed" && normal.2.files.isEmpty, "backup removed once confirmed")
+    let once = run("restored", emptySnapshot(), comesBack: 1)
+    expect(once.0 == "restored|service_refreshed" && equivalent(once.1.data, emptySnapshot()) && once.2.files.isEmpty, "written again")
+    let always = run("restored|country_restored", emptySnapshot(), comesBack: 9)
+    expect(always.0.hasPrefix("location_error:") && always.0.hasSuffix("|country_restored|country_refreshed"), "not called restored")
+    expect(always.2.files["original.json"] != nil, "backup never left its place")
+    expect(run("applied", simulated(3, 4), comesBack: 1).0 == "applied|service_refreshed", "applied again")
+    let lost = run("applied|country_applied:US", simulated(3, 4), comesBack: 9)
+    expect(lost.0 == "applied|country_applied:US|country_refreshed|service_lost" && lost.2.files["original.json"] != nil, "a restart would not help")
+}
+
+test("The original backup stays until the running service has accepted the restored values") {
+    func restore(_ change: (MockLocationService) -> Void) -> (String, MockBackups) {
+        let p = MockPreferences(), b = MockBackups(), location = MockLocationService()
+        b.files["original.json"] = emptySnapshot()
+        change(location)
+        return (HelperCoordinator.refreshServices(
+            after: "restored", target: emptySnapshot(), country: MockLocationService(), location: location, preferences: p, backups: b, wait: { _ in }
+        ), b)
+    }
+    for failing in ["cache", "restart", "announce"] {
+        let refused = restore { $0.failing = failing }
+        expect(refused.0.hasPrefix("restored|service_pending:") && refused.1.files["original.json"] != nil, "\(failing) failed, backup kept")
+    }
+    let done = restore { _ in }
+    expect(done.0 == "restored|service_refreshed" && done.1.files.isEmpty, "removed once accepted")
+}
+
+test("Settings changed before the refresh are compared with what was asked for") {
+    for (result, wanted) in [("applied|country_applied:US", simulated(3, 4)), ("restored|country_restored", emptySnapshot())] {
+        let p = MockPreferences(), b = MockBackups(), country = MockLocationService()
+        p.data = wanted
+        b.files["original.json"] = emptySnapshot()
+        country.onRestart = { p.data = simulated(1, 2) } // older values come back while the country service is refreshed
+        let text = HelperCoordinator.refreshServices(
+            after: result, target: wanted, country: country, location: MockLocationService(), preferences: p, backups: b, wait: { _ in }
+        )
+        expect(equivalent(p.data, wanted) && text == result + "|country_refreshed|service_refreshed", "written again: \(result)")
+    }
+    let unknown = HelperCoordinator.refreshServices(
+        after: "restored", target: nil, country: MockLocationService(), location: MockLocationService(), preferences: MockPreferences(), wait: { _ in }
+    )
+    expect(unknown.hasPrefix("location_error:"), "without the target nothing is confirmed")
+}
+
+test("The last digit that the system tool cannot print does not count as a difference") {
+    // `defaults read` prints 16 significant digits, while a coordinate may need 17.
+    expect(equivalent(simulated(89.123456789012345, 139.76712345678901), simulated(89.12345678901234, 139.767123456789)), "same place")
+    expect(!equivalent(simulated(1, 2), simulated(1.000001, 2)), "the next visible digit is a difference")
+}
+
+test("A damaged location backup does not keep the country code locked") {
+    let (_, b, locEngine) = fixtures()
+    var broken = emptySnapshot()
+    broken[domains[0]] = nil
+    b.files["original.json"] = broken
+    let original = sampleCountryCacheData(), store = MockCountryStore(original)
+    let cEngine = CountryCacheEngine(store, MockRawBackups())
+    _ = try cEngine.apply(countryCode: "US")
+    let result = try HelperCoordinator.runRestore(locationEngine: locEngine, countryEngine: cEngine, keepLocationBackup: true)
+    expect(result.hasPrefix("location_error:") && result.hasSuffix("|country_restored") && store.bytes == original, "restored on its own")
 }
 
 print(String(passed) + " tests passed. No system preferences were accessed.")

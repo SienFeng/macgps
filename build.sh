@@ -20,6 +20,9 @@ xcrun swiftc -O -swift-version 5 "$ROOT/LocationCore.swift" "$ROOT/Tests/main.sw
 xcrun swiftc -O -swift-version 5 "$ROOT/UILogic.swift" "$ROOT/Tests/UILogic/main.swift" -o "$WORK/ui-tests"
 "$WORK/ui-tests"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+GUI_FLAGS=(-O)
+if [[ "${SDK_VERSION%%.*}" -ge 27 ]]; then GUI_FLAGS+=(-D MACOS_27_SDK); fi
 for ARCH in arm64 x86_64; do
   xcrun swiftc -O -swift-version 5 -sdk "$SDK" -target "$ARCH-apple-macos13.0" "$ROOT/LocationCore.swift" "$ROOT/Helper/main.swift" -o "$WORK/helper-$ARCH"
 done
@@ -33,12 +36,14 @@ SIZE="$(/usr/bin/stat -f %z "$HELPER")"
 printf 'let expectedHelperSHA256 = "%s"\nlet expectedHelperSize = %s\n' "$HASH" "$SIZE" > "$WORK/PinnedHelper.swift"
 xcrun swiftc -O -swift-version 5 "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/Tests/HelperIntegrity/main.swift" -o "$WORK/test-helper"
 "$WORK/test-helper" "$HELPER"
+xcrun swiftc -O -swift-version 5 "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/UILogic.swift" "$ROOT/Updater.swift" "$ROOT/Tests/Updater/main.swift" -o "$WORK/test-updater"
+"$WORK/test-updater"
 for ARCH in arm64 x86_64; do
-  xcrun swiftc -O -swift-version 5 -sdk "$SDK" -target "$ARCH-apple-macos13.0" -framework AppKit -framework CoreLocation -framework CoreServices -framework MapKit -framework QuartzCore -framework SystemConfiguration "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/UILogic.swift" "$ROOT/GlassComponents.swift" "$ROOT/main.swift" -o "$WORK/gui-$ARCH"
+  xcrun swiftc "${GUI_FLAGS[@]}" -swift-version 5 -sdk "$SDK" -target "$ARCH-apple-macos13.0" -framework AppKit -framework CoreLocation -framework CoreServices -framework MapKit -framework QuartzCore -framework SystemConfiguration "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/UILogic.swift" "$ROOT/GlassComponents.swift" "$ROOT/SystemActions.swift" "$ROOT/Updater.swift" "$ROOT/main.swift" -o "$WORK/gui-$ARCH"
 done
 lipo -create "$WORK/gui-arm64" "$WORK/gui-x86_64" -output "$APP/Contents/MacOS/MacLocation"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
-cp "$ROOT/AppIcon.icns" "$ROOT/AuthorQR.png" "$ROOT/LICENSE" "$ROOT/ORIGINAL-LICENSE" "$APP/Contents/Resources/"
+cp "$ROOT/AppIcon.icns" "$ROOT/LICENSE" "$ROOT/ORIGINAL-LICENSE" "$APP/Contents/Resources/"
 chmod 755 "$APP/Contents/MacOS/MacLocation"
 codesign --force --sign - --options runtime --entitlements "$ROOT/Entitlements.plist" "$APP"
 codesign --verify --deep --strict --all-architectures "$APP"

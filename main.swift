@@ -3,12 +3,14 @@ import CoreLocation
 import CoreServices
 import Foundation
 import MapKit
+import Network
 import QuartzCore
 import SystemConfiguration
 
-private let appVersionString = "1.4.0-beta.7"
-private let appAgent = "MacGPS/1.4.0-beta.7 (macOS desktop map picker)"
-private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
+// Read from Info.plist so that the version shown and the one compared with GitHub are always the same.
+private let appVersionString = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+private let appAgent = "MacGPS/\(appVersionString) (macOS desktop map picker)"
+private let panelWidth: CGFloat = 324
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
 enum SystemNetworkInspector {
@@ -118,122 +120,6 @@ enum SystemNetworkInspector {
     }
 }
 
-enum SystemLocaleSwitcher {
-    private static let backupKey = "originalAppleLocaleBackup"
-    private static let absentSentinel = "__MACGPS_LOCALE_ABSENT__"
-
-    private static func explicitGlobalAppleLocale() -> String? {
-        guard let global = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String,
-              !global.isEmpty else {
-            return nil
-        }
-        return global
-    }
-
-    static func currentAppleLocale() -> String {
-        explicitGlobalAppleLocale() ?? Locale.current.identifier
-    }
-
-    static func hasBackup(defaults: UserDefaults) -> Bool {
-        if let saved = defaults.string(forKey: backupKey), !saved.isEmpty {
-            return true
-        }
-        return false
-    }
-
-    static func switchRegion(to regionCode: String, defaults: UserDefaults) -> (previous: String, updated: String) {
-        let explicit = explicitGlobalAppleLocale()
-        let current = explicit ?? Locale.current.identifier
-        if !hasBackup(defaults: defaults) {
-            defaults.set(explicit ?? absentSentinel, forKey: backupKey)
-        }
-        let target = RegionLocaleHelper.targetLocale(currentLocale: current, targetRegion: regionCode)
-        CFPreferencesSetValue(
-            "AppleLocale" as CFString,
-            target as CFString,
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        )
-        CFPreferencesSynchronize(
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        )
-        return (current, target)
-    }
-
-    static func restoreIfBackedUp(defaults: UserDefaults) -> String? {
-        guard let saved = defaults.string(forKey: backupKey), !saved.isEmpty else {
-            return nil
-        }
-        if saved == absentSentinel {
-            CFPreferencesSetValue(
-                "AppleLocale" as CFString,
-                nil,
-                kCFPreferencesAnyApplication,
-                kCFPreferencesCurrentUser,
-                kCFPreferencesAnyHost
-            )
-            CFPreferencesSynchronize(
-                kCFPreferencesAnyApplication,
-                kCFPreferencesCurrentUser,
-                kCFPreferencesAnyHost
-            )
-            defaults.removeObject(forKey: backupKey)
-            return "系统默认"
-        }
-        CFPreferencesSetValue(
-            "AppleLocale" as CFString,
-            saved as CFString,
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        )
-        CFPreferencesSynchronize(
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        )
-        defaults.removeObject(forKey: backupKey)
-        return saved
-    }
-}
-
-enum SystemRestart {
-    /// Requests a standard graceful macOS restart via loginwindow (apps can prompt to save work).
-    static func requestGracefulRestart() -> OSStatus {
-        var targetDesc = AEAddressDesc()
-        let bundleID = Array("com.apple.loginwindow".utf8)
-        let descErr = AECreateDesc(DescType(typeApplicationBundleID), bundleID, bundleID.count, &targetDesc)
-        guard descErr == noErr else { return OSStatus(descErr) }
-        defer { AEDisposeDesc(&targetDesc) }
-
-        let permErr = AEDeterminePermissionToAutomateTarget(
-            &targetDesc,
-            AEEventClass(kCoreEventClass),
-            AEEventID(kAERestart),
-            true
-        )
-        guard permErr == noErr else { return permErr }
-
-        var event = AppleEvent()
-        let eventErr = AECreateAppleEvent(
-            AEEventClass(kCoreEventClass),
-            AEEventID(kAERestart),
-            &targetDesc,
-            AEReturnID(kAutoGenerateReturnID),
-            AETransactionID(kAnyTransactionID),
-            &event
-        )
-        guard eventErr == noErr else { return OSStatus(eventErr) }
-        defer { AEDisposeDesc(&event) }
-
-        var reply = AppleEvent()
-        return AESendMessage(&event, &reply, AESendMode(kAENoReply), Int(kAEDefaultTimeout))
-    }
-}
-
 /// Restricted ephemeral URLSession delegate that only follows HTTPS redirects on allowlisted Amap hosts.
 final class AmapRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
@@ -258,9 +144,24 @@ final class AmapRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSWindowDelegate, NSTextFieldDelegate, NSGestureRecognizerDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSWindowDelegate, NSTextFieldDelegate, NSGestureRecognizerDelegate, MKLocalSearchCompleterDelegate, NSMenuItemValidation {
+    /// One row under the search field.
+    enum SearchRow {
+        case place(SearchResultItem)
+        case saved(SavedPlace)
+        case suggestion(MKLocalSearchCompletion)
+        /// Offers the other search service for a place Apple Maps does not know. The text is sent there only on a click.
+        case openStreetMap(String)
+    }
+
     var window: NSWindow!
     var activeAboutSheet: ClosableSheetWindow?
+    var updateState = UpdateState.idle
+    var updateGeneration = 0
+    var cancelUpdateDownload: (() -> Void)?
+    weak var updateStatusLabel: NSTextField?
+    weak var updateButton: GlassPillButton?
+    let updateDot = NSView()
     var activeDiagnosticsSheet: ClosableSheetWindow?
     var mapView: MKMapView!
     var activeAnnotation: ActiveLocationAnnotation!
@@ -284,15 +185,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var syncCountryCodeBeta = false
     var countryCodePreference: String = CountryCodePreset.autoCode
     var resolvedGeocodedISO: String?
+    var resolvedTimeZoneID: String?
+    var locationProbe: OneShotLocationProbe?
+    var checkButton: GlassPillButton!
+    var driftSwitch: NSSwitch!
+    var driftTimer: Timer?
+    var driftProbe: OneShotLocationProbe?
+    var driftState = DriftState.matching {
+        didSet { NSApp.dockTile.badgeLabel = driftState == .drifted ? "!" : nil }
+    }
+    var deletionUndos: [DeletionUndo] = []
+    var driftActivity: NSObjectProtocol?
+    var toastUndoButton: NSButton!
     let countryGeocoder = CLGeocoder()
     var geocodeWorkItem: DispatchWorkItem?
     var geocodeGeneration = 0
+    var activeIPTasks: [URLSessionDataTask] = []
+    var followedIPPoint: LocationPoint?
+    var followedIPProxyMode: ProxyModeKind?
+    var networkMonitor: NWPathMonitor?
     var diagRefreshToken = 0
     var isDarkMode = false
     var recentsExpanded = false
     var revertingCoordinates = false
     var restartRecommended = false
     var toastTimer: DispatchWorkItem?
+    var toastGeneration = 0
     var clickMonitor: Any?
 
     let defaults = UserDefaults.standard
@@ -332,18 +250,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var searchField: NSTextField!
     var searchKeyBadge: NSTextField!
     var clearSearchButton: GlassIconButton!
-    var privacyLabel: NSTextField!
     var resultsCard: GlassSurfaceView!
     var resultsStack: NSStackView!
     var resultsHeightConstraint: NSLayoutConstraint!
+    let suggestionCompleter = MKLocalSearchCompleter()
+    var suggestionQuery: String?
+    var suggestionTimer: DispatchWorkItem?
+    var answeredSuggestionQuery: String?
+    /// The outcome of the last operation while it is on screen; other notices are added to it instead of replacing it.
+    var resultStatus: StatusMessage?
 
     // Permanent compact favorites capsule bar
-    var favoritesSection: NSView!
-    var favoritesDivider: HairlineView!
     var favoritesScroll: NSScrollView!
     var favoritesChipStack: NSStackView!
 
     var locationTitleLabel: NSTextField!
+    var locationSubtitleLabel: NSTextField!
     var favoriteHeaderButton: GlassIconButton!
     var copyButton: GlassIconButton!
     var coordWell: TranslucentWellView!
@@ -361,14 +283,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var applyButton: GlassPillButton!
     var restoreButton: GlassPillButton!
     var restartButton: GlassPillButton!
+    var restartRow: InteractiveRowButton!
 
     // v1.4 Beta: Country-code cache sync & environment diagnostics
-    var countrySyncWell: TranslucentWellView!
     var syncCountrySwitch: NSSwitch!
     var countryPickerContainer: NSStackView!
     var countryPopup: NSPopUpButton!
     var countryRowDetailLabel: NSTextField!
-    var diagnosticsButton: NSButton!
+    var diagnosticsButton: InteractiveRowButton!
+    var diagnosticsValueLabel: NSTextField!
 
     // Live diagnostics sheet labels
     var diagLocaleValue: NSTextField?
@@ -387,8 +310,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var recentChevron: NSImageView!
     var recentCountLabel: NSTextField!
     var recentDisclosureBody: NSStackView!
-    var recentListScroll: NSScrollView!
-    var recentListHeightConstraint: NSLayoutConstraint!
     var recentListStack: NSStackView!
     var clearHistoryButton: NSButton!
 
@@ -399,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var utilityGlass: GlassSurfaceView!
     var aboutButton: GlassIconButton!
     var centerButton: GlassIconButton!
+    var followIPButton: GlassIconButton!
     var zoomGlass: GlassSurfaceView!
     var zoomInButton: GlassIconButton!
     var zoomOutButton: GlassIconButton!
@@ -412,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var attributionLabel: NSTextField!
     var toastPill: GlassSurfaceView!
     var toastLabel: NSTextField!
+    var toastTrailing: NSLayoutConstraint!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Version 1.1 stored searches in defaults and used the shared HTTP cache.
@@ -463,12 +386,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         refreshDiagnosticsButtonBadge()
         scheduleCountryGeocode(for: selected)
         let initial = LocationUILogic.initialStatus(for: selected, lastOperation: defaults.dictionary(forKey: "lastOperation"))
-        setStatus(initial)
+        setStatus(addingDriftNote(initial))
+        setRestartRecommended(false)
         checkOSUpgradeNotice()
         setBusy(false)
+        if SystemActions.isPreview {
+            window.title = "MacGPS 预览版"
+            window.titleVisibility = .visible
+            setStatus(StatusMessage(title: "预览版 · 不会修改系统", detail: "", tone: .neutral))
+        }
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        checkAppliedLocationAfterRestart()
+        updateDriftMonitor()
+        checkForUpdates(automatic: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -497,6 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         appItem.submenu = appMenu
         appMenu.addItem(withTitle: "关于 MacGPS", action: #selector(about), keyEquivalent: "")
         appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Mac位置修改", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "退出 Mac位置修改", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let editItem = NSMenuItem()
@@ -521,21 +454,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         viewItem.submenu = view
         view.addItem(withTitle: "搜索地点或粘贴链接", action: #selector(focusSearch), keyEquivalent: "f")
         view.addItem(withTitle: "回到选定位置", action: #selector(centerPin), keyEquivalent: "0")
+        view.addItem(withTitle: "跟随出口 IP 选点", action: #selector(followIPClicked), keyEquivalent: "i")
         view.addItem(.separator())
         let providerMenuItem = NSMenuItem(title: "地图提供商", action: nil, keyEquivalent: "")
         mapProviderMenu = NSMenu(title: "地图提供商")
         providerMenuItem.submenu = mapProviderMenu
         view.addItem(providerMenuItem)
         view.addItem(.separator())
-        view.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "=")
+        view.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "+")
+        // The same key without Shift, which most keyboards print as "=".
+        let zoomInPlain = view.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInPlain.isHidden = true
+        zoomInPlain.allowsKeyEquivalentWhenHidden = true
         view.addItem(withTitle: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
         view.addItem(.separator())
-        view.addItem(withTitle: "环境诊断（Beta）…", action: #selector(openDiagnosticsClicked), keyEquivalent: "d")
+        view.addItem(withTitle: "环境诊断…", action: #selector(openDiagnosticsClicked), keyEquivalent: "d")
         let aiPromptItem = NSMenuItem(title: "复制 AI 排障提示词", action: #selector(copyAIPromptFromMenuClicked), keyEquivalent: "P")
         aiPromptItem.keyEquivalentModifierMask = [.command, .shift]
         view.addItem(aiPromptItem)
 
+        let windowItem = NSMenuItem()
+        windowItem.title = "窗口"
+        menu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowItem.submenu = windowMenu
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+
         NSApp.mainMenu = menu
+    }
+
+    /// A dialog opened from the menu bar while another one is open would wait behind it and appear unexpectedly later.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard window.attachedSheet != nil else { return true }
+        return ![#selector(about), #selector(openDiagnosticsClicked), #selector(followIPClicked), #selector(menuConfigureCustomMapProvider)]
+            .contains(menuItem.action)
     }
 
     private func setupWindow() {
@@ -552,8 +505,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         window.minSize = NSSize(width: 760, height: 560)
         window.backgroundColor = .windowBackgroundColor
         window.delegate = self
-        window.setFrameAutosaveName("MacLocationWindow")
         window.center()
+        window.setFrameAutosaveName("MacLocationWindow") // moves the window to where it was last time
 
         let rootView = AppearanceObservingView(frame: window.contentRect(forFrameRect: window.frame))
         rootView.wantsLayer = true
@@ -621,10 +574,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         rootView.addSubview(attributionPill)
         rootView.addSubview(toastPill)
 
-        let offlineCenter = offlineBanner.centerXAnchor.constraint(equalTo: rootView.centerXAnchor, constant: 80)
-        offlineCenter.priority = .defaultHigh
-        let instructionCenter = instructionPill.centerXAnchor.constraint(equalTo: rootView.centerXAnchor, constant: 120)
-        instructionCenter.priority = .defaultHigh
+        let offlineCenter = offlineBanner.centerXAnchor.constraint(equalTo: rootView.centerXAnchor, constant: panelWidth / 2)
+        offlineCenter.priority = .fittingSizeCompression
+        let instructionCenter = instructionPill.centerXAnchor.constraint(equalTo: rootView.centerXAnchor, constant: panelWidth / 2)
+        instructionCenter.priority = .fittingSizeCompression
 
         NSLayoutConstraint.activate([
             titlebarDragView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
@@ -632,18 +585,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             titlebarDragView.topAnchor.constraint(equalTo: rootView.topAnchor),
             titlebarDragView.bottomAnchor.constraint(equalTo: safeTop, constant: 8),
 
-            inspectorCard.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            inspectorCard.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 14),
             inspectorCard.topAnchor.constraint(equalTo: safeTop, constant: 8),
-            inspectorCard.widthAnchor.constraint(equalToConstant: 308),
+            inspectorCard.widthAnchor.constraint(equalToConstant: panelWidth),
             inspectorCard.bottomAnchor.constraint(lessThanOrEqualTo: rootView.bottomAnchor, constant: -14),
 
-            resultsCard.leadingAnchor.constraint(equalTo: inspectorCard.leadingAnchor),
-            resultsCard.trailingAnchor.constraint(equalTo: inspectorCard.trailingAnchor),
-            resultsCard.topAnchor.constraint(equalTo: searchWell.bottomAnchor, constant: 8),
+            resultsCard.leadingAnchor.constraint(equalTo: searchWell.leadingAnchor),
+            resultsCard.trailingAnchor.constraint(equalTo: searchWell.trailingAnchor),
+            resultsCard.topAnchor.constraint(equalTo: searchWell.bottomAnchor, constant: 6),
             resultsCard.bottomAnchor.constraint(lessThanOrEqualTo: rootView.bottomAnchor, constant: -20),
 
             rightControlCluster.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
-            rightControlCluster.topAnchor.constraint(equalTo: safeTop, constant: 8),
+            rightControlCluster.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 14),
 
             providerGlass.trailingAnchor.constraint(equalTo: rightControlCluster.leadingAnchor, constant: -10),
             providerGlass.topAnchor.constraint(equalTo: rightControlCluster.topAnchor),
@@ -664,110 +617,125 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
             toastPill.centerXAnchor.constraint(equalTo: instructionPill.centerXAnchor),
             toastPill.bottomAnchor.constraint(equalTo: instructionPill.topAnchor, constant: -10),
+            toastPill.leadingAnchor.constraint(greaterThanOrEqualTo: inspectorCard.trailingAnchor, constant: 14),
+            toastPill.trailingAnchor.constraint(lessThanOrEqualTo: rootView.trailingAnchor, constant: -14),
         ])
     }
 
+    /// Floating glass card as tall as its content. In short windows the middle part scrolls; search and actions stay put.
     private func buildInspectorCard() {
-        inspectorCard = GlassSurfaceView(
-            cornerRadius: 24,
-            style: .regular,
-            interactive: false,
-            allowsWindowDrag: true,
-            fallbackMaterial: .hudWindow
-        )
+        inspectorCard = GlassSurfaceView(cornerRadius: 24, allowsWindowDrag: true, fallbackMaterial: .hudWindow)
+        let panel = inspectorCard.contentContainer
+
+        buildSearchField()
+        let footer = buildActionFooter()
 
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 0
-        inspectorCard.contentContainer.addSubview(stack)
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 14, right: 14)
+
+        inputErrorLabel = makeWrappingLabel(LocationUILogic.invalidCoordinateError, size: 12, color: .panelBad)
+        inputErrorLabel.isHidden = true
+        let sections: [NSView] = [
+            buildFavoritesBar(), buildPlaceHeader(), buildCoordinateReadout(), inputErrorLabel, buildCountrySyncGroup(), buildToolsGroup(),
+        ]
+        for section in sections {
+            stack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+        }
+
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        let scroll = OverlayScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.documentView = document
+
+        let hugContent = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+        // Below the window-size priority (500), so tall content scrolls instead of growing the window.
+        hugContent.priority = NSLayoutConstraint.Priority(490)
+        panel.addSubview(scroll)
+        panel.addSubview(searchWell)
+        panel.addSubview(footer)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: inspectorCard.contentContainer.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: inspectorCard.contentContainer.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: inspectorCard.contentContainer.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: inspectorCard.contentContainer.bottomAnchor),
+            searchWell.topAnchor.constraint(equalTo: panel.topAnchor, constant: 14),
+            searchWell.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 14),
+            searchWell.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: searchWell.bottomAnchor, constant: 10),
+            scroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            footer.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            footer.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            footer.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
+            hugContent,
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
         ])
+    }
 
-        // 1. Search Section (Apple Maps search + Coordinates + Amap/Apple/Google Share Links)
-        let searchSection = NSStackView()
-        searchSection.orientation = .vertical
-        searchSection.alignment = .leading
-        searchSection.spacing = 7
-        searchSection.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 11, right: 14)
-
-        searchWell = TranslucentWellView(cornerRadius: 17)
-        let searchIcon = makeSymbolView("magnifyingglass", size: 13.5, weight: .semibold, tint: .secondaryLabelColor)
+    private func buildSearchField() {
+        searchWell = TranslucentWellView(cornerRadius: 18)
+        let searchIcon = makeSymbolView("magnifyingglass", size: 13, weight: .medium, tint: .panelSecondary)
 
         searchField = NSTextField()
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 12.5)
+        searchField.font = .systemFont(ofSize: 13)
         searchField.textColor = .labelColor
-        searchField.placeholderString = "搜索地点、坐标或粘贴高德链接"
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: "搜索地点、坐标或分享链接",
+            attributes: [.foregroundColor: NSColor.panelTertiary, .font: NSFont.systemFont(ofSize: 13)]
+        )
         searchField.usesSingleLineMode = true
         searchField.cell?.isScrollable = true
         searchField.cell?.wraps = false
         searchField.delegate = self
-        searchField.setAccessibilityLabel("搜索地点、坐标或粘贴高德链接")
+        suggestionCompleter.delegate = self
+        suggestionCompleter.resultTypes = [.address, .pointOfInterest]
+        // The whole world, so suggestions do not depend on where this Mac is.
+        suggestionCompleter.region = MKCoordinateRegion(.world)
+        searchField.setAccessibilityLabel("搜索地点、坐标或粘贴高德、苹果、Google 分享链接")
 
-        searchKeyBadge = makeLabel("⌘F", size: 10.5, weight: .medium, color: .tertiaryLabelColor)
+        searchKeyBadge = makeLabel("⌘F", size: 11, weight: .regular, color: .panelTertiary)
         clearSearchButton = GlassIconButton(
-            symbol: "xmark.circle.fill",
-            pointSize: 13,
-            weight: .medium,
-            tint: .tertiaryLabelColor,
-            tooltip: "清空搜索",
-            accessibilityLabel: "清空搜索",
-            hoverRadius: 10,
-            target: self,
-            action: #selector(clearSearchClicked)
+            symbol: "xmark.circle.fill", pointSize: 13, weight: .medium, tint: .panelSecondary,
+            tooltip: "清空搜索", accessibilityLabel: "清空搜索", hoverRadius: 10,
+            target: self, action: #selector(clearSearchClicked)
         )
         clearSearchButton.isHidden = true
 
-        searchWell.addSubview(searchIcon)
-        searchWell.addSubview(searchField)
-        searchWell.addSubview(searchKeyBadge)
-        searchWell.addSubview(clearSearchButton)
+        for view in [searchIcon, searchField!, searchKeyBadge!, clearSearchButton!] { searchWell.addSubview(view) }
         NSLayoutConstraint.activate([
-            searchWell.heightAnchor.constraint(equalToConstant: 34),
-            searchIcon.leadingAnchor.constraint(equalTo: searchWell.leadingAnchor, constant: 11),
+            searchWell.heightAnchor.constraint(equalToConstant: 36),
+            searchIcon.leadingAnchor.constraint(equalTo: searchWell.leadingAnchor, constant: 12),
             searchIcon.centerYAnchor.constraint(equalTo: searchWell.centerYAnchor),
             searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 7),
             searchField.centerYAnchor.constraint(equalTo: searchWell.centerYAnchor),
-            searchField.trailingAnchor.constraint(equalTo: clearSearchButton.leadingAnchor, constant: -4),
-            searchKeyBadge.trailingAnchor.constraint(equalTo: searchWell.trailingAnchor, constant: -11),
+            searchField.trailingAnchor.constraint(equalTo: clearSearchButton.leadingAnchor, constant: -6),
+            searchKeyBadge.trailingAnchor.constraint(equalTo: searchWell.trailingAnchor, constant: -13),
             searchKeyBadge.centerYAnchor.constraint(equalTo: searchWell.centerYAnchor),
             clearSearchButton.trailingAnchor.constraint(equalTo: searchWell.trailingAnchor, constant: -7),
             clearSearchButton.centerYAnchor.constraint(equalTo: searchWell.centerYAnchor),
             clearSearchButton.widthAnchor.constraint(equalToConstant: 20),
             clearSearchButton.heightAnchor.constraint(equalToConstant: 20),
         ])
+    }
 
-        privacyLabel = makeWrappingLabel(
-            LocationUILogic.disclosureText(mapProvider: currentMapProvider, searchEngine: currentSearchEngine),
-            size: 10.5,
-            color: .secondaryLabelColor
-        )
-        searchSection.addArrangedSubview(searchWell)
-        searchSection.addArrangedSubview(privacyLabel)
-        searchWell.widthAnchor.constraint(equalTo: searchSection.widthAnchor, constant: -28).isActive = true
-        privacyLabel.widthAnchor.constraint(equalTo: searchSection.widthAnchor, constant: -28).isActive = true
-
-        let sep1 = HairlineView()
-        stack.addArrangedSubview(searchSection)
-        stack.addArrangedSubview(sep1)
-        searchSection.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        sep1.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        // 2. Permanent Compact Favorites Capsule Bar (visible whenever >= 1 favorite exists)
-        favoritesSection = NSView()
-        favoritesSection.translatesAutoresizingMaskIntoConstraints = false
-        favoritesSection.isHidden = true
-
-        let favHeader = makeLabel("常用收藏", size: 10.5, weight: .medium, color: .secondaryLabelColor)
+    private func buildFavoritesBar() -> NSView {
         favoritesChipStack = NSStackView()
         favoritesChipStack.translatesAutoresizingMaskIntoConstraints = false
         favoritesChipStack.orientation = .horizontal
@@ -777,292 +745,319 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         favoritesScroll = NSScrollView()
         favoritesScroll.translatesAutoresizingMaskIntoConstraints = false
         favoritesScroll.drawsBackground = false
-        favoritesScroll.hasHorizontalScroller = false
-        favoritesScroll.hasVerticalScroller = false
         favoritesScroll.borderType = .noBorder
         favoritesScroll.documentView = favoritesChipStack
-
-        favoritesSection.addSubview(favHeader)
-        favoritesSection.addSubview(favoritesScroll)
+        favoritesScroll.isHidden = true
         NSLayoutConstraint.activate([
-            favHeader.leadingAnchor.constraint(equalTo: favoritesSection.leadingAnchor, constant: 16),
-            favHeader.topAnchor.constraint(equalTo: favoritesSection.topAnchor, constant: 9),
-
-            favoritesScroll.leadingAnchor.constraint(equalTo: favoritesSection.leadingAnchor, constant: 14),
-            favoritesScroll.trailingAnchor.constraint(equalTo: favoritesSection.trailingAnchor, constant: -14),
-            favoritesScroll.topAnchor.constraint(equalTo: favHeader.bottomAnchor, constant: 6),
-            favoritesScroll.bottomAnchor.constraint(equalTo: favoritesSection.bottomAnchor, constant: -10),
             favoritesScroll.heightAnchor.constraint(equalToConstant: 28),
             favoritesChipStack.heightAnchor.constraint(equalToConstant: 28),
         ])
+        return favoritesScroll
+    }
 
-        favoritesDivider = HairlineView()
-        favoritesDivider.isHidden = true
-        stack.addArrangedSubview(favoritesSection)
-        stack.addArrangedSubview(favoritesDivider)
-        favoritesSection.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        favoritesDivider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        // 3. Selection & Actions Section
-        let selectionSection = NSStackView()
-        selectionSection.orientation = .vertical
-        selectionSection.alignment = .leading
-        selectionSection.spacing = 11
-        selectionSection.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 12, right: 16)
-
-        let headerRow = NSStackView()
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 10
-
-        let badge = NSView()
-        badge.translatesAutoresizingMaskIntoConstraints = false
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = 11
-        badge.layer?.cornerCurve = .continuous
-        badge.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-        let pinIcon = makeSymbolView("mappin.and.ellipse", size: 17, weight: .semibold, tint: .controlAccentColor)
-        badge.addSubview(pinIcon)
-        NSLayoutConstraint.activate([
-            badge.widthAnchor.constraint(equalToConstant: 36),
-            badge.heightAnchor.constraint(equalToConstant: 36),
-            pinIcon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            pinIcon.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
-        ])
-
-        let titleStack = NSStackView()
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 2
-        let subLabel = makeLabel("所选位置", size: 10.5, weight: .regular, color: .secondaryLabelColor)
-        locationTitleLabel = makeLabel(selected.name, size: 16.5, weight: .semibold, color: .labelColor)
-        locationTitleLabel.lineBreakMode = .byTruncatingTail
-        locationTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleStack.addArrangedSubview(subLabel)
-        titleStack.addArrangedSubview(locationTitleLabel)
+    private func buildPlaceHeader() -> NSView {
+        locationTitleLabel = makeWrappingLabel("", size: 18, color: .labelColor)
+        locationTitleLabel.font = .systemFont(ofSize: 18, weight: .bold)
+        locationTitleLabel.maximumNumberOfLines = 2
+        locationTitleLabel.cell?.truncatesLastVisibleLine = true
+        locationTitleLabel.isSelectable = false
+        locationSubtitleLabel = makeWrappingLabel("", size: 12, color: .panelSecondary)
+        locationSubtitleLabel.maximumNumberOfLines = 2
+        locationSubtitleLabel.cell?.truncatesLastVisibleLine = true
+        locationSubtitleLabel.isSelectable = false
 
         favoriteHeaderButton = GlassIconButton(
-            symbol: "star",
-            pointSize: 13.5,
-            weight: .medium,
-            tint: .secondaryLabelColor,
-            tooltip: "收藏并在地图上标记",
-            accessibilityLabel: "收藏当前位置",
-            hoverRadius: 8,
-            target: self,
-            action: #selector(toggleHeaderFavorite)
+            symbol: "star", pointSize: 14, weight: .medium, tint: .panelSecondary,
+            tooltip: "收藏并在地图上标记", accessibilityLabel: "收藏当前位置", hoverRadius: 7,
+            target: self, action: #selector(toggleHeaderFavorite)
         )
         copyButton = GlassIconButton(
-            symbol: "doc.on.doc",
-            pointSize: 13.5,
-            weight: .medium,
-            tint: .secondaryLabelColor,
-            tooltip: "复制坐标",
-            accessibilityLabel: "复制坐标",
-            hoverRadius: 8,
-            target: self,
-            action: #selector(copyCoordinates)
+            symbol: "doc.on.doc", pointSize: 13, weight: .medium, tint: .panelSecondary,
+            tooltip: "复制坐标", accessibilityLabel: "复制坐标", hoverRadius: 7,
+            target: self, action: #selector(copyCoordinates)
         )
+
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let compactHeight = header.heightAnchor.constraint(equalToConstant: 42)
+        compactHeight.priority = .defaultLow
+        let badge = IconTileView(symbol: "mappin.and.ellipse", color: .systemRed, size: 42)
+        for view in [badge, locationTitleLabel!, locationSubtitleLabel!, favoriteHeaderButton!, copyButton!] { header.addSubview(view) }
         NSLayoutConstraint.activate([
-            favoriteHeaderButton.widthAnchor.constraint(equalToConstant: 28),
-            favoriteHeaderButton.heightAnchor.constraint(equalToConstant: 28),
+            badge.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 2),
+            badge.topAnchor.constraint(equalTo: header.topAnchor),
+            header.heightAnchor.constraint(greaterThanOrEqualToConstant: 42),
+            compactHeight,
+            locationTitleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+            locationTitleLabel.topAnchor.constraint(equalTo: header.topAnchor),
+            locationTitleLabel.trailingAnchor.constraint(equalTo: favoriteHeaderButton.leadingAnchor, constant: -8),
+            locationSubtitleLabel.leadingAnchor.constraint(equalTo: locationTitleLabel.leadingAnchor),
+            locationSubtitleLabel.trailingAnchor.constraint(equalTo: locationTitleLabel.trailingAnchor),
+            locationSubtitleLabel.topAnchor.constraint(equalTo: locationTitleLabel.bottomAnchor, constant: 2),
+            locationSubtitleLabel.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor),
+            copyButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: 5),
+            copyButton.topAnchor.constraint(equalTo: header.topAnchor, constant: 6),
             copyButton.widthAnchor.constraint(equalToConstant: 28),
             copyButton.heightAnchor.constraint(equalToConstant: 28),
+            favoriteHeaderButton.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -2),
+            favoriteHeaderButton.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
+            favoriteHeaderButton.widthAnchor.constraint(equalToConstant: 28),
+            favoriteHeaderButton.heightAnchor.constraint(equalToConstant: 28),
         ])
+        return header
+    }
 
-        headerRow.addArrangedSubview(badge)
-        headerRow.addArrangedSubview(titleStack)
-        headerRow.addArrangedSubview(favoriteHeaderButton)
-        headerRow.addArrangedSubview(copyButton)
-        headerRow.setCustomSpacing(4, after: favoriteHeaderButton)
-        titleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        // Coordinate Inputs Group
-        coordWell = TranslucentWellView(cornerRadius: 12)
+    private func buildCoordinateReadout() -> NSView {
+        coordWell = TranslucentWellView(cornerRadius: 14)
         latField = makeCoordTextField(label: "纬度")
         lonField = makeCoordTextField(label: "经度")
-        let latRow = makeCoordRow(title: "纬度", field: latField)
-        let coordDivider = HairlineView()
-        let lonRow = makeCoordRow(title: "经度", field: lonField)
-
-        let coordStack = NSStackView(views: [latRow, coordDivider, lonRow])
-        coordStack.translatesAutoresizingMaskIntoConstraints = false
-        coordStack.orientation = .vertical
-        coordStack.alignment = .leading
-        coordStack.spacing = 0
-        coordWell.addSubview(coordStack)
+        let lat = makeCoordCell(title: "纬度", field: latField)
+        let lon = makeCoordCell(title: "经度", field: lonField)
+        let divider = HairlineView(horizontal: false)
+        for view in [lat, divider, lon] { coordWell.addSubview(view) }
         NSLayoutConstraint.activate([
-            coordStack.leadingAnchor.constraint(equalTo: coordWell.leadingAnchor, constant: 12),
-            coordStack.trailingAnchor.constraint(equalTo: coordWell.trailingAnchor, constant: -12),
-            coordStack.topAnchor.constraint(equalTo: coordWell.topAnchor),
-            coordStack.bottomAnchor.constraint(equalTo: coordWell.bottomAnchor),
-            latRow.widthAnchor.constraint(equalTo: coordStack.widthAnchor),
-            coordDivider.widthAnchor.constraint(equalTo: coordStack.widthAnchor),
-            lonRow.widthAnchor.constraint(equalTo: coordStack.widthAnchor),
+            coordWell.heightAnchor.constraint(equalToConstant: 56),
+            lat.leadingAnchor.constraint(equalTo: coordWell.leadingAnchor, constant: 12),
+            lat.topAnchor.constraint(equalTo: coordWell.topAnchor),
+            lat.bottomAnchor.constraint(equalTo: coordWell.bottomAnchor),
+            lat.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -8),
+            divider.centerXAnchor.constraint(equalTo: coordWell.centerXAnchor),
+            divider.topAnchor.constraint(equalTo: coordWell.topAnchor, constant: 11),
+            divider.bottomAnchor.constraint(equalTo: coordWell.bottomAnchor, constant: -11),
+            lon.leadingAnchor.constraint(equalTo: divider.trailingAnchor, constant: 12),
+            lon.topAnchor.constraint(equalTo: coordWell.topAnchor),
+            lon.bottomAnchor.constraint(equalTo: coordWell.bottomAnchor),
+            lon.trailingAnchor.constraint(equalTo: coordWell.trailingAnchor, constant: -8),
         ])
+        return coordWell
+    }
 
-        inputErrorLabel = makeWrappingLabel(LocationUILogic.invalidCoordinateError, size: 11, color: .systemRed)
-        inputErrorLabel.isHidden = true
-
-        // v1.4 Beta: Optional Country Code Cache Sync + GeoServices Cache Cleanup
-        countrySyncWell = TranslucentWellView(cornerRadius: 12)
-        let countryWellStack = NSStackView()
-        countryWellStack.translatesAutoresizingMaskIntoConstraints = false
-        countryWellStack.orientation = .vertical
-        countryWellStack.alignment = .leading
-        countryWellStack.spacing = 0
-
-        let toggleRow = NSView()
-        toggleRow.translatesAutoresizingMaskIntoConstraints = false
-        let syncTitleLabel = makeLabel("海外地区同步", size: 12, weight: .medium, color: .labelColor)
-        syncTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
-
-        let betaPill = NSView()
-        betaPill.translatesAutoresizingMaskIntoConstraints = false
-        betaPill.wantsLayer = true
-        betaPill.layer?.cornerRadius = 5
-        betaPill.layer?.cornerCurve = .continuous
-        betaPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.18).cgColor
-        let betaText = makeLabel("Beta", size: 9.5, weight: .semibold, color: .systemOrange)
-        betaPill.addSubview(betaText)
-        NSLayoutConstraint.activate([
-            betaText.leadingAnchor.constraint(equalTo: betaPill.leadingAnchor, constant: 5),
-            betaText.trailingAnchor.constraint(equalTo: betaPill.trailingAnchor, constant: -5),
-            betaText.topAnchor.constraint(equalTo: betaPill.topAnchor, constant: 1.5),
-            betaText.bottomAnchor.constraint(equalTo: betaPill.bottomAnchor, constant: -1.5),
-        ])
+    private func buildCountrySyncGroup() -> NSView {
+        let well = TranslucentWellView(cornerRadius: 14)
+        let title = makeLabel("海外地区同步", size: 13, weight: .medium, color: .labelColor)
 
         syncCountrySwitch = NSSwitch()
         syncCountrySwitch.translatesAutoresizingMaskIntoConstraints = false
-        syncCountrySwitch.controlSize = .mini
+        syncCountrySwitch.controlSize = .small
         syncCountrySwitch.state = syncCountryCodeBeta ? .on : .off
         syncCountrySwitch.target = self
         syncCountrySwitch.action = #selector(syncCountryToggled)
-        syncCountrySwitch.toolTip = "实验性功能：同步改写并锁定 countryd 国家码缓存并清理地图缓存，尝试去除苹果地图高德标并解锁地区功能"
-        syncCountrySwitch.setAccessibilityLabel("同步国家码 Beta")
+        syncCountrySwitch.toolTip = "应用位置时同步系统国家码并清理地图缓存"
+        syncCountrySwitch.setAccessibilityLabel("海外地区同步")
 
-        toggleRow.addSubview(syncTitleLabel)
-        toggleRow.addSubview(betaPill)
-        toggleRow.addSubview(syncCountrySwitch)
-        NSLayoutConstraint.activate([
-            toggleRow.heightAnchor.constraint(equalToConstant: 34),
-            syncTitleLabel.leadingAnchor.constraint(equalTo: toggleRow.leadingAnchor),
-            syncTitleLabel.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
-            betaPill.leadingAnchor.constraint(equalTo: syncTitleLabel.trailingAnchor, constant: 6),
-            betaPill.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
-            syncCountrySwitch.trailingAnchor.constraint(equalTo: toggleRow.trailingAnchor),
-            syncCountrySwitch.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
-        ])
-
-        countryPickerContainer = NSStackView()
-        countryPickerContainer.translatesAutoresizingMaskIntoConstraints = false
-        countryPickerContainer.orientation = .vertical
-        countryPickerContainer.alignment = .leading
-        countryPickerContainer.spacing = 5
-        countryPickerContainer.isHidden = !syncCountryCodeBeta
-
-        let countryDivider = HairlineView()
-        let pickerRow = NSView()
-        pickerRow.translatesAutoresizingMaskIntoConstraints = false
-        let countryPickerLabel = makeLabel("目标国家", size: 11.5, weight: .regular, color: .secondaryLabelColor)
-        countryPickerLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let toggleRow = NSView()
+        toggleRow.translatesAutoresizingMaskIntoConstraints = false
+        let tile = IconTileView(symbol: "globe", color: .systemBlue, size: 24)
+        for view in [tile, title, syncCountrySwitch!] { toggleRow.addSubview(view) }
 
         countryPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         countryPopup.translatesAutoresizingMaskIntoConstraints = false
-        countryPopup.controlSize = .small
-        countryPopup.font = .systemFont(ofSize: 11.5)
+        countryPopup.isBordered = false
+        countryPopup.font = .systemFont(ofSize: 13)
+        countryPopup.alignment = .right
         countryPopup.target = self
         countryPopup.action = #selector(countryPresetChanged)
-        countryPopup.setAccessibilityLabel("目标国家码")
+        countryPopup.setAccessibilityLabel("目标国家")
         for preset in CountryCodePreset.presets {
             countryPopup.addItem(withTitle: preset.label)
             countryPopup.lastItem?.representedObject = preset.code
         }
-
-        pickerRow.addSubview(countryPickerLabel)
+        let pickerTitle = makeLabel("目标国家", size: 13, weight: .regular, color: .labelColor)
+        let pickerRow = NSView()
+        pickerRow.translatesAutoresizingMaskIntoConstraints = false
+        pickerRow.addSubview(pickerTitle)
         pickerRow.addSubview(countryPopup)
+
+        countryRowDetailLabel = makeWrappingLabel("", size: 12, color: .panelSecondary)
+        countryRowDetailLabel.isSelectable = false
+        let divider = HairlineView()
+        countryPickerContainer = NSStackView(views: [divider, pickerRow, countryRowDetailLabel])
+        countryPickerContainer.translatesAutoresizingMaskIntoConstraints = false
+        countryPickerContainer.orientation = .vertical
+        countryPickerContainer.alignment = .leading
+        countryPickerContainer.spacing = 0
+        countryPickerContainer.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 11, right: 0)
+        countryPickerContainer.isHidden = !syncCountryCodeBeta
+
+        let stack = NSStackView(views: [toggleRow, countryPickerContainer])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        well.addSubview(stack)
+        for row in [toggleRow, countryPickerContainer!] { row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        for row in [divider, pickerRow, countryRowDetailLabel!] {
+            row.widthAnchor.constraint(equalTo: countryPickerContainer.widthAnchor).isActive = true
+        }
         NSLayoutConstraint.activate([
-            pickerRow.heightAnchor.constraint(equalToConstant: 28),
-            countryPickerLabel.leadingAnchor.constraint(equalTo: pickerRow.leadingAnchor),
-            countryPickerLabel.centerYAnchor.constraint(equalTo: pickerRow.centerYAnchor),
-            countryPopup.leadingAnchor.constraint(greaterThanOrEqualTo: countryPickerLabel.trailingAnchor, constant: 8),
-            countryPopup.trailingAnchor.constraint(equalTo: pickerRow.trailingAnchor),
+            stack.leadingAnchor.constraint(equalTo: well.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: well.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: well.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: well.bottomAnchor),
+            toggleRow.heightAnchor.constraint(equalToConstant: 42),
+            tile.leadingAnchor.constraint(equalTo: toggleRow.leadingAnchor, constant: -2),
+            tile.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
+            title.leadingAnchor.constraint(equalTo: tile.trailingAnchor, constant: 10),
+            title.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
+            syncCountrySwitch.trailingAnchor.constraint(equalTo: toggleRow.trailingAnchor),
+            syncCountrySwitch.centerYAnchor.constraint(equalTo: toggleRow.centerYAnchor),
+            pickerRow.heightAnchor.constraint(equalToConstant: 38),
+            pickerTitle.leadingAnchor.constraint(equalTo: pickerRow.leadingAnchor),
+            pickerTitle.centerYAnchor.constraint(equalTo: pickerRow.centerYAnchor),
+            countryPopup.leadingAnchor.constraint(greaterThanOrEqualTo: pickerTitle.trailingAnchor, constant: 8),
+            countryPopup.trailingAnchor.constraint(equalTo: pickerRow.trailingAnchor, constant: 5),
             countryPopup.centerYAnchor.constraint(equalTo: pickerRow.centerYAnchor),
-            countryPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 162),
         ])
+        return well
+    }
 
-        countryRowDetailLabel = makeWrappingLabel("应用时备份并锁定 countryd 缓存，同时清理地图缓存。", size: 10, color: .tertiaryLabelColor)
+    /// Diagnostics and location records as one grouped list.
+    private func buildToolsGroup() -> NSView {
+        let well = TranslucentWellView(cornerRadius: 14)
+        func makeRow(_ title: String, symbol: String, color: NSColor, value: NSTextField, chevron: NSImageView, onClick: @escaping () -> Void) -> InteractiveRowButton {
+            let row = InteractiveRowButton(cornerRadius: 14)
+            row.onClick = onClick
+            row.setAccessibilityLabel(title)
+            let icon = IconTileView(symbol: symbol, color: color, size: 24)
+            let label = makeLabel(title, size: 13, weight: .regular, color: .labelColor)
+            for view in [icon, label, value, chevron] { row.addSubview(view) }
+            NSLayoutConstraint.activate([
+                row.heightAnchor.constraint(equalToConstant: 42),
+                icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 10),
+                icon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                label.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 44),
+                label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                chevron.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
+                chevron.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                value.trailingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -7),
+                value.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            ])
+            return row
+        }
 
-        countryPickerContainer.addArrangedSubview(countryDivider)
-        countryPickerContainer.addArrangedSubview(pickerRow)
-        countryPickerContainer.addArrangedSubview(countryRowDetailLabel)
-        countryPickerContainer.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 8, right: 0)
+        diagnosticsValueLabel = makeLabel("", size: 13, weight: .regular, color: .panelSecondary)
+        diagnosticsButton = makeRow(
+            "环境诊断", symbol: "stethoscope", color: .systemGreen, value: diagnosticsValueLabel,
+            chevron: makeSymbolView("chevron.right", size: 10, weight: .semibold, tint: .panelTertiary)
+        ) { [weak self] in self?.openDiagnosticsClicked() }
+        diagnosticsButton.toolTip = "检查系统地区、网络出口、苹果地图、代理和系统国家码 ⌘D"
+
+        recentCountLabel = makeLabel("0", size: 13, weight: .regular, color: .panelSecondary)
+        recentChevron = makeSymbolView("chevron.right", size: 10, weight: .semibold, tint: .panelTertiary)
+        let recordsRow = makeRow("位置记录", symbol: "clock.fill", color: .systemOrange, value: recentCountLabel, chevron: recentChevron) { [weak self] in
+            self?.toggleRecents()
+        }
+
+        recentListStack = NSStackView()
+        recentListStack.translatesAutoresizingMaskIntoConstraints = false
+        recentListStack.orientation = .vertical
+        recentListStack.alignment = .leading
+        recentListStack.spacing = 0
+        clearHistoryButton = NSButton(title: "清除本机位置记录…", target: self, action: #selector(clearHistoryClicked))
+        clearHistoryButton.translatesAutoresizingMaskIntoConstraints = false
+        clearHistoryButton.isBordered = false
+        clearHistoryButton.font = .systemFont(ofSize: 12)
+        clearHistoryButton.contentTintColor = .controlAccentColor
+        recentDisclosureBody = NSStackView(views: [HairlineView(), recentListStack, clearHistoryButton])
+        recentDisclosureBody.translatesAutoresizingMaskIntoConstraints = false
+        recentDisclosureBody.orientation = .vertical
+        recentDisclosureBody.alignment = .leading
+        recentDisclosureBody.spacing = 4
+        recentDisclosureBody.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 10, right: 4)
+        recentDisclosureBody.isHidden = true
+
+        let restartHint = makeLabel("通常不需要", size: 12, weight: .regular, color: .panelSecondary)
+        restartRow = makeRow(
+            "重启 Mac", symbol: "power", color: .systemGray, value: restartHint,
+            chevron: makeSymbolView("chevron.right", size: 10, weight: .semibold, tint: .panelTertiary)
+        ) { [weak self] in self?.restartClicked() }
+
+        let driftRow = NSView()
+        driftRow.translatesAutoresizingMaskIntoConstraints = false
+        driftRow.toolTip = "MacGPS 打开时每 5 分钟读取一次系统位置，偏离所选位置就提醒；只在本机比较，不保存不发送"
+        let driftIcon = IconTileView(symbol: "bell.fill", color: .systemPurple, size: 24)
+        let driftLabel = makeLabel("偏离提醒", size: 13, weight: .regular, color: .labelColor)
+        driftSwitch = NSSwitch()
+        driftSwitch.translatesAutoresizingMaskIntoConstraints = false
+        driftSwitch.controlSize = .small
+        driftSwitch.state = defaults.bool(forKey: "driftAlert") ? .on : .off
+        driftSwitch.target = self
+        driftSwitch.action = #selector(driftToggled)
+        driftSwitch.setAccessibilityLabel("偏离提醒")
+        for view in [driftIcon, driftLabel, driftSwitch!] { driftRow.addSubview(view) }
         NSLayoutConstraint.activate([
-            countryDivider.widthAnchor.constraint(equalTo: countryPickerContainer.widthAnchor),
-            pickerRow.widthAnchor.constraint(equalTo: countryPickerContainer.widthAnchor),
-            countryRowDetailLabel.widthAnchor.constraint(equalTo: countryPickerContainer.widthAnchor),
+            driftRow.heightAnchor.constraint(equalToConstant: 42),
+            driftIcon.leadingAnchor.constraint(equalTo: driftRow.leadingAnchor, constant: 10),
+            driftIcon.centerYAnchor.constraint(equalTo: driftRow.centerYAnchor),
+            driftLabel.leadingAnchor.constraint(equalTo: driftRow.leadingAnchor, constant: 44),
+            driftLabel.centerYAnchor.constraint(equalTo: driftRow.centerYAnchor),
+            driftSwitch.trailingAnchor.constraint(equalTo: driftRow.trailingAnchor, constant: -12),
+            driftSwitch.centerYAnchor.constraint(equalTo: driftRow.centerYAnchor),
         ])
 
-        countryWellStack.addArrangedSubview(toggleRow)
-        countryWellStack.addArrangedSubview(countryPickerContainer)
-        countrySyncWell.addSubview(countryWellStack)
+        let divider = HairlineView()
+        let driftDivider = HairlineView()
+        let restartDivider = HairlineView()
+        let stack = NSStackView(views: [diagnosticsButton, divider, driftRow, driftDivider, restartRow, restartDivider, recordsRow, recentDisclosureBody])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .trailing
+        stack.spacing = 0
+        well.addSubview(stack)
+        for row in [diagnosticsButton!, driftRow, restartRow!, recordsRow, recentDisclosureBody!] { row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        for row in recentDisclosureBody.arrangedSubviews.dropLast() {
+            row.widthAnchor.constraint(equalTo: recentDisclosureBody.widthAnchor, constant: -8).isActive = true
+        }
         NSLayoutConstraint.activate([
-            countryWellStack.leadingAnchor.constraint(equalTo: countrySyncWell.leadingAnchor, constant: 12),
-            countryWellStack.trailingAnchor.constraint(equalTo: countrySyncWell.trailingAnchor, constant: -12),
-            countryWellStack.topAnchor.constraint(equalTo: countrySyncWell.topAnchor),
-            countryWellStack.bottomAnchor.constraint(equalTo: countrySyncWell.bottomAnchor),
-            toggleRow.widthAnchor.constraint(equalTo: countryWellStack.widthAnchor),
-            countryPickerContainer.widthAnchor.constraint(equalTo: countryWellStack.widthAnchor),
+            divider.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44),
+            driftDivider.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44),
+            restartDivider.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44),
+            stack.leadingAnchor.constraint(equalTo: well.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: well.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: well.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: well.bottomAnchor),
         ])
+        return well
+    }
 
-        // Status Strip
-        let statusRow = NSView()
-        statusRow.translatesAutoresizingMaskIntoConstraints = false
+    private func buildActionFooter() -> NSView {
         statusDot = NSView()
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 3
-        statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-
-        statusTitleLabel = makeLabel("尚未应用", size: 11, weight: .medium, color: .secondaryLabelColor)
+        statusDot.layer?.cornerRadius = 4
+        statusTitleLabel = makeLabel("尚未应用", size: 13, weight: .medium, color: .labelColor)
         statusTitleLabel.lineBreakMode = .byTruncatingTail
-
-        statusDetailLabel = makeWrappingLabel("", size: 11, color: .secondaryLabelColor)
+        statusDetailLabel = makeWrappingLabel("", size: 12, color: .panelSecondary)
         statusDetailLabel.isSelectable = false
 
-        statusDetailScroll = NSScrollView()
+        let detailDoc = FlippedView()
+        detailDoc.translatesAutoresizingMaskIntoConstraints = false
+        detailDoc.addSubview(statusDetailLabel)
+        statusDetailScroll = OverlayScrollView()
         statusDetailScroll.translatesAutoresizingMaskIntoConstraints = false
         statusDetailScroll.drawsBackground = false
         statusDetailScroll.hasVerticalScroller = true
         statusDetailScroll.autohidesScrollers = true
         statusDetailScroll.borderType = .noBorder
-        let detailDoc = FlippedView()
-        detailDoc.translatesAutoresizingMaskIntoConstraints = false
-        detailDoc.addSubview(statusDetailLabel)
         statusDetailScroll.documentView = detailDoc
         statusDetailHeightConstraint = statusDetailScroll.heightAnchor.constraint(equalToConstant: 0)
-        statusDetailHeightConstraint.priority = .defaultHigh
-        statusDetailScroll.isHidden = true
 
-        statusRow.addSubview(statusDot)
-        statusRow.addSubview(statusTitleLabel)
-        statusRow.addSubview(statusDetailScroll)
+        let statusRow = NSView()
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        for view in [statusDot!, statusTitleLabel!, statusDetailScroll!] { statusRow.addSubview(view) }
         NSLayoutConstraint.activate([
-            statusDot.leadingAnchor.constraint(equalTo: statusRow.leadingAnchor, constant: 2),
-            statusDot.topAnchor.constraint(equalTo: statusRow.topAnchor, constant: 4.5),
-            statusDot.widthAnchor.constraint(equalToConstant: 6),
-            statusDot.heightAnchor.constraint(equalToConstant: 6),
-
-            statusTitleLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 7),
+            statusDot.leadingAnchor.constraint(equalTo: statusRow.leadingAnchor, constant: 1),
+            statusDot.centerYAnchor.constraint(equalTo: statusTitleLabel.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 8),
+            statusDot.heightAnchor.constraint(equalToConstant: 8),
+            statusTitleLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 8),
             statusTitleLabel.trailingAnchor.constraint(equalTo: statusRow.trailingAnchor),
             statusTitleLabel.topAnchor.constraint(equalTo: statusRow.topAnchor),
-
             statusDetailScroll.leadingAnchor.constraint(equalTo: statusTitleLabel.leadingAnchor),
             statusDetailScroll.trailingAnchor.constraint(equalTo: statusRow.trailingAnchor),
-            statusDetailScroll.topAnchor.constraint(equalTo: statusTitleLabel.bottomAnchor, constant: 4),
+            statusDetailScroll.topAnchor.constraint(equalTo: statusTitleLabel.bottomAnchor, constant: 3),
             statusDetailScroll.bottomAnchor.constraint(equalTo: statusRow.bottomAnchor),
             statusDetailHeightConstraint,
-
             detailDoc.widthAnchor.constraint(equalTo: statusDetailScroll.contentView.widthAnchor),
             statusDetailLabel.leadingAnchor.constraint(equalTo: detailDoc.leadingAnchor),
             statusDetailLabel.trailingAnchor.constraint(equalTo: detailDoc.trailingAnchor),
@@ -1070,156 +1065,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             statusDetailLabel.bottomAnchor.constraint(equalTo: detailDoc.bottomAnchor),
         ])
 
-        let actionsRow = NSStackView()
-        actionsRow.orientation = .horizontal
-        actionsRow.alignment = .centerY
-        actionsRow.distribution = .fill
-        actionsRow.spacing = 8
-
-        applyButton = GlassButtonFactory.makeActionButton(title: "应用位置", primary: true, target: self, action: #selector(applyClicked))
-        restoreButton = GlassButtonFactory.makeActionButton(title: "恢复定位", primary: false, target: self, action: #selector(restoreClicked))
-        actionsRow.addArrangedSubview(applyButton)
-        actionsRow.addArrangedSubview(restoreButton)
-        NSLayoutConstraint.activate([
-            applyButton.widthAnchor.constraint(equalTo: restoreButton.widthAnchor, multiplier: 1.25),
-        ])
-
-        restartButton = GlassButtonFactory.makeRestartButton(target: self, action: #selector(restartClicked))
-        let restartNote = makeLabel("应用或恢复后，需重启 Mac 生效", size: 10.5, weight: .regular, color: .tertiaryLabelColor)
-        restartNote.alignment = .center
-
-        diagnosticsButton = NSButton(title: "环境诊断与修复（高德标 / News / 代理）", target: self, action: #selector(openDiagnosticsClicked))
-        diagnosticsButton.translatesAutoresizingMaskIntoConstraints = false
-        diagnosticsButton.isBordered = false
-        diagnosticsButton.font = .systemFont(ofSize: 11, weight: .medium)
-        diagnosticsButton.contentTintColor = .controlAccentColor
-        diagnosticsButton.alignment = .center
-        diagnosticsButton.toolTip = "一键检测系统地区、Apple 出口、国际地图瓦片、代理 TUN 模式与 countryd 缓存"
-
         statusAIPromptButton = GlassPillButton(
-            title: "复制 AI 排障提示词（交给电脑 AI 排查）",
-            symbol: "sparkles",
-            style: .secondary,
-            height: 26,
-            fontSize: 11,
-            target: self,
-            action: #selector(copyAIPromptFromErrorClicked)
+            title: "复制 AI 排障提示词", symbol: "sparkles", style: .secondary, height: 30, fontSize: 12,
+            target: self, action: #selector(copyAIPromptFromErrorClicked)
         )
-        statusAIPromptButton.toolTip = "复制包含本次报错与本机脱敏环境信息的排障提示词，粘贴给本机 AI Agent 即可继续排查修复"
+        statusAIPromptButton.toolTip = "复制本次报错与脱敏后的环境信息，粘贴给电脑上的 AI 助手继续排查"
         statusAIPromptButton.isHidden = true
 
-        selectionSection.addArrangedSubview(headerRow)
-        selectionSection.addArrangedSubview(coordWell)
-        selectionSection.addArrangedSubview(inputErrorLabel)
-        selectionSection.addArrangedSubview(countrySyncWell)
-        selectionSection.addArrangedSubview(statusRow)
-        selectionSection.addArrangedSubview(statusAIPromptButton)
-        selectionSection.addArrangedSubview(actionsRow)
-        selectionSection.addArrangedSubview(restartButton)
-        selectionSection.addArrangedSubview(restartNote)
-        selectionSection.addArrangedSubview(diagnosticsButton)
-        selectionSection.setCustomSpacing(8, after: coordWell)
-        selectionSection.setCustomSpacing(6, after: statusRow)
-        selectionSection.setCustomSpacing(8, after: actionsRow)
-        selectionSection.setCustomSpacing(5, after: restartButton)
-        selectionSection.setCustomSpacing(4, after: restartNote)
-
-        let selectionRows: [NSView] = [headerRow, coordWell!, inputErrorLabel!, countrySyncWell!, statusRow, statusAIPromptButton!, actionsRow, restartButton!, restartNote, diagnosticsButton!]
-        for child in selectionRows {
-            child.widthAnchor.constraint(equalTo: selectionSection.widthAnchor, constant: -32).isActive = true
+        func action(_ title: String, _ style: GlassPillButton.Style, _ selector: Selector) -> GlassPillButton {
+            GlassPillButton(title: title, style: style, height: 38, fontSize: 13, target: self, action: selector)
         }
+        applyButton = action("应用位置", .primaryAccent, #selector(applyClicked))
+        restoreButton = action("恢复定位", .secondary, #selector(restoreClicked))
+        restartButton = action("立即重启 Mac", .primarySuccess, #selector(restartClicked))
+        restartButton.isHidden = true
+        checkButton = GlassPillButton(title: "核对定位是否生效", symbol: "checkmark.shield", style: .secondary, height: 30, fontSize: 12, target: self, action: #selector(checkLocationClicked))
+        checkButton.toolTip = "读取一次系统当前返回的位置，只在本机与所选位置比较"
+        checkButton.isHidden = true
+        let actionRow = NSStackView(views: [applyButton, restoreButton])
+        actionRow.orientation = .horizontal
+        actionRow.spacing = 8
+        applyButton.widthAnchor.constraint(equalTo: restoreButton.widthAnchor, multiplier: 1.45).isActive = true
 
-        let sep2 = HairlineView()
-        stack.addArrangedSubview(selectionSection)
-        stack.addArrangedSubview(sep2)
-        selectionSection.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        sep2.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let stack = NSStackView(views: [statusRow, statusAIPromptButton, checkButton, restartButton, actionRow])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(10, after: statusRow)
+        for row in stack.arrangedSubviews { row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
 
-        // 4. Collapsible Location Records Section
-        let recentSection = NSStackView()
-        recentSection.orientation = .vertical
-        recentSection.alignment = .leading
-        recentSection.spacing = 0
-        recentSection.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 6, right: 10)
-
-        let disclosureHeader = InteractiveRowButton(cornerRadius: 10)
-        disclosureHeader.onClick = { [weak self] in self?.toggleRecents() }
-        let bookmarkIcon = makeSymbolView("bookmark", size: 12.5, weight: .medium, tint: .secondaryLabelColor)
-        let recentLabel = makeLabel("位置记录", size: 11.5, weight: .medium, color: .secondaryLabelColor)
-        recentCountLabel = makeLabel("0", size: 10.5, weight: .regular, color: .tertiaryLabelColor)
-        recentChevron = makeSymbolView("chevron.right", size: 10, weight: .semibold, tint: .tertiaryLabelColor)
-
-        disclosureHeader.addSubview(bookmarkIcon)
-        disclosureHeader.addSubview(recentLabel)
-        disclosureHeader.addSubview(recentCountLabel)
-        disclosureHeader.addSubview(recentChevron)
+        let footer = NSView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        let divider = HairlineView()
+        footer.addSubview(divider)
+        footer.addSubview(stack)
         NSLayoutConstraint.activate([
-            disclosureHeader.heightAnchor.constraint(equalToConstant: 34),
-            bookmarkIcon.leadingAnchor.constraint(equalTo: disclosureHeader.leadingAnchor, constant: 6),
-            bookmarkIcon.centerYAnchor.constraint(equalTo: disclosureHeader.centerYAnchor),
-            recentLabel.leadingAnchor.constraint(equalTo: bookmarkIcon.trailingAnchor, constant: 7),
-            recentLabel.centerYAnchor.constraint(equalTo: disclosureHeader.centerYAnchor),
-            recentChevron.trailingAnchor.constraint(equalTo: disclosureHeader.trailingAnchor, constant: -6),
-            recentChevron.centerYAnchor.constraint(equalTo: disclosureHeader.centerYAnchor),
-            recentCountLabel.trailingAnchor.constraint(equalTo: recentChevron.leadingAnchor, constant: -6),
-            recentCountLabel.centerYAnchor.constraint(equalTo: disclosureHeader.centerYAnchor),
+            divider.topAnchor.constraint(equalTo: footer.topAnchor),
+            divider.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: footer.topAnchor, constant: 13),
+            stack.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: footer.bottomAnchor, constant: -14),
         ])
-
-        recentDisclosureBody = NSStackView()
-        recentDisclosureBody.orientation = .vertical
-        recentDisclosureBody.alignment = .leading
-        recentDisclosureBody.spacing = 6
-        recentDisclosureBody.edgeInsets = NSEdgeInsets(top: 4, left: 2, bottom: 6, right: 2)
-        recentDisclosureBody.isHidden = true
-
-        recentListStack = NSStackView()
-        recentListStack.translatesAutoresizingMaskIntoConstraints = false
-        recentListStack.orientation = .vertical
-        recentListStack.alignment = .leading
-        recentListStack.spacing = 2
-
-        let recentDoc = FlippedView()
-        recentDoc.translatesAutoresizingMaskIntoConstraints = false
-        recentDoc.addSubview(recentListStack)
-        recentListScroll = NSScrollView()
-        recentListScroll.translatesAutoresizingMaskIntoConstraints = false
-        recentListScroll.drawsBackground = false
-        recentListScroll.hasVerticalScroller = true
-        recentListScroll.autohidesScrollers = true
-        recentListScroll.borderType = .noBorder
-        recentListScroll.documentView = recentDoc
-        recentListHeightConstraint = recentListScroll.heightAnchor.constraint(equalToConstant: 0)
-        recentListHeightConstraint.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            recentListHeightConstraint,
-            recentDoc.widthAnchor.constraint(equalTo: recentListScroll.contentView.widthAnchor),
-            recentListStack.leadingAnchor.constraint(equalTo: recentDoc.leadingAnchor),
-            recentListStack.trailingAnchor.constraint(equalTo: recentDoc.trailingAnchor),
-            recentListStack.topAnchor.constraint(equalTo: recentDoc.topAnchor),
-            recentListStack.bottomAnchor.constraint(equalTo: recentDoc.bottomAnchor),
-        ])
-
-        clearHistoryButton = NSButton(title: "清除本机位置记录…", target: self, action: #selector(clearHistoryClicked))
-        clearHistoryButton.translatesAutoresizingMaskIntoConstraints = false
-        clearHistoryButton.isBordered = false
-        clearHistoryButton.font = .systemFont(ofSize: 11.5, weight: .regular)
-        clearHistoryButton.contentTintColor = .controlAccentColor
-
-        recentDisclosureBody.addArrangedSubview(recentListScroll)
-        recentDisclosureBody.addArrangedSubview(clearHistoryButton)
-        recentListScroll.widthAnchor.constraint(equalTo: recentDisclosureBody.widthAnchor, constant: -4).isActive = true
-
-        recentSection.addArrangedSubview(disclosureHeader)
-        recentSection.addArrangedSubview(recentDisclosureBody)
-        disclosureHeader.widthAnchor.constraint(equalTo: recentSection.widthAnchor, constant: -20).isActive = true
-        recentDisclosureBody.widthAnchor.constraint(equalTo: recentSection.widthAnchor, constant: -20).isActive = true
-
-        stack.addArrangedSubview(recentSection)
-        recentSection.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return footer
     }
 
     private func buildResultsPopover() {
-        resultsCard = GlassSurfaceView(cornerRadius: 18, style: .regular, interactive: false, fallbackMaterial: .popover)
+        resultsCard = GlassSurfaceView(cornerRadius: 12, fallbackMaterial: .popover)
         resultsCard.isHidden = true
 
         let scroll = NSScrollView()
@@ -1288,12 +1182,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             pointSize: 15,
             weight: .medium,
             tint: .labelColor,
-            tooltip: "关于 MacGPS · 给项目标 Star / 联系作者",
+            tooltip: "关于 MacGPS · 检查更新",
             accessibilityLabel: "关于 MacGPS",
             hoverRadius: 12,
             target: self,
             action: #selector(about)
         )
+        updateDot.translatesAutoresizingMaskIntoConstraints = false
+        updateDot.wantsLayer = true
+        updateDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+        updateDot.layer?.cornerRadius = 3.5
+        updateDot.isHidden = true
+        updateDot.setAccessibilityElement(true)
+        updateDot.setAccessibilityRole(.image)
+        updateDot.setAccessibilityLabel("有新版本")
+        aboutButton.addSubview(updateDot)
+        NSLayoutConstraint.activate([
+            updateDot.widthAnchor.constraint(equalToConstant: 7),
+            updateDot.heightAnchor.constraint(equalToConstant: 7),
+            updateDot.topAnchor.constraint(equalTo: aboutButton.topAnchor, constant: 8),
+            updateDot.trailingAnchor.constraint(equalTo: aboutButton.trailingAnchor, constant: -8),
+        ])
         let utilDivider = HairlineView()
         centerButton = GlassIconButton(
             symbol: "location.fill",
@@ -1306,7 +1215,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             target: self,
             action: #selector(centerPin)
         )
-        let utilStack = NSStackView(views: [aboutButton, utilDivider, centerButton])
+        let followDivider = HairlineView()
+        followIPButton = GlassIconButton(
+            symbol: "network",
+            pointSize: 14.5,
+            weight: .medium,
+            tint: .labelColor,
+            tooltip: "跟随出口 IP 选点 ⌘I（向 3 个 IP 定位服务查询）",
+            accessibilityLabel: "跟随出口 IP 选点",
+            hoverRadius: 12,
+            target: self,
+            action: #selector(followIPClicked)
+        )
+        let utilStack = NSStackView(views: [aboutButton, utilDivider, centerButton, followDivider, followIPButton])
         utilStack.translatesAutoresizingMaskIntoConstraints = false
         utilStack.orientation = .vertical
         utilStack.alignment = .centerX
@@ -1323,6 +1244,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             utilDivider.widthAnchor.constraint(equalToConstant: 20),
             centerButton.widthAnchor.constraint(equalToConstant: 38),
             centerButton.heightAnchor.constraint(equalToConstant: 37),
+            followDivider.widthAnchor.constraint(equalToConstant: 20),
+            followIPButton.widthAnchor.constraint(equalToConstant: 38),
+            followIPButton.heightAnchor.constraint(equalToConstant: 37),
         ])
 
         zoomGlass = GlassSurfaceView(cornerRadius: 19, style: .regular, interactive: true, fallbackMaterial: .hudWindow)
@@ -1395,8 +1319,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     private func buildBannersAndPills() {
         offlineBanner = GlassSurfaceView(cornerRadius: 16, style: .regular, interactive: false, fallbackMaterial: .hudWindow)
         offlineBanner.isHidden = true
-        offlineLabel = makeLabel("地图暂时无法加载。你仍可以输入坐标、粘贴分享链接或切换地图提供商。", size: 11.5, weight: .medium, color: .secondaryLabelColor)
+        offlineLabel = makeLabel("地图暂时无法加载，请检查网络或切换地图提供商。", size: 11.5, weight: .medium, color: .panelSecondary)
         offlineLabel.lineBreakMode = .byTruncatingTail
+        // Even a hidden banner takes part in the layout, so without this its text sets the smallest window width.
+        offlineLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         offlineBanner.contentContainer.addSubview(offlineLabel)
         NSLayoutConstraint.activate([
             offlineLabel.leadingAnchor.constraint(equalTo: offlineBanner.contentContainer.leadingAnchor, constant: 14),
@@ -1406,8 +1332,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         ])
 
         instructionPill = GlassSurfaceView(cornerRadius: 16, style: .regular, interactive: false, fallbackMaterial: .hudWindow)
-        let instructionLabel = makeLabel("点击地图或拖动红色标记来选点", size: 11.5, weight: .medium, color: .secondaryLabelColor)
+        let instructionLabel = makeLabel("点击地图或拖动红色标记来选点", size: 11.5, weight: .medium, color: .panelSecondary)
+        instructionLabel.lineBreakMode = .byTruncatingTail
+        instructionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         instructionPill.contentContainer.addSubview(instructionLabel)
+        instructionPill.isHidden = defaults.bool(forKey: "hasPickedOnMap")
         NSLayoutConstraint.activate([
             instructionLabel.leadingAnchor.constraint(equalTo: instructionPill.contentContainer.leadingAnchor, constant: 14),
             instructionLabel.trailingAnchor.constraint(equalTo: instructionPill.contentContainer.trailingAnchor, constant: -14),
@@ -1417,7 +1346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         attributionPill = GlassSurfaceView(cornerRadius: 12, style: .clear, interactive: false, fallbackMaterial: .hudWindow)
         attributionPill.isHidden = true
-        attributionLabel = makeLabel("", size: 10, weight: .medium, color: .secondaryLabelColor)
+        attributionLabel = makeLabel("", size: 10, weight: .medium, color: .panelSecondary)
         attributionLabel.lineBreakMode = .byTruncatingTail
         attributionPill.contentContainer.addSubview(attributionLabel)
         NSLayoutConstraint.activate([
@@ -1431,10 +1360,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         toastPill = GlassSurfaceView(cornerRadius: 16, style: .regular, interactive: false, fallbackMaterial: .hudWindow)
         toastPill.isHidden = true
         toastLabel = makeLabel("", size: 12, weight: .medium, color: .labelColor)
+        toastLabel.lineBreakMode = .byTruncatingMiddle // a long place name must not push the message out of the window
+        toastLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         toastPill.contentContainer.addSubview(toastLabel)
+        toastUndoButton = NSButton(title: "撤销", target: self, action: #selector(toastUndoClicked))
+        toastUndoButton.translatesAutoresizingMaskIntoConstraints = false
+        toastUndoButton.isBordered = false
+        toastUndoButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        toastUndoButton.contentTintColor = .controlAccentColor
+        toastUndoButton.isHidden = true
+        toastPill.contentContainer.addSubview(toastUndoButton)
+        toastTrailing = toastLabel.trailingAnchor.constraint(equalTo: toastPill.contentContainer.trailingAnchor, constant: -15)
         NSLayoutConstraint.activate([
             toastLabel.leadingAnchor.constraint(equalTo: toastPill.contentContainer.leadingAnchor, constant: 15),
-            toastLabel.trailingAnchor.constraint(equalTo: toastPill.contentContainer.trailingAnchor, constant: -15),
+            toastTrailing,
+            toastUndoButton.trailingAnchor.constraint(equalTo: toastPill.contentContainer.trailingAnchor, constant: -15),
+            toastUndoButton.centerYAnchor.constraint(equalTo: toastLabel.centerYAnchor),
             toastLabel.topAnchor.constraint(equalTo: toastPill.contentContainer.topAnchor, constant: 8),
             toastLabel.bottomAnchor.constraint(equalTo: toastPill.contentContainer.bottomAnchor, constant: -8),
         ])
@@ -1447,6 +1388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             }
             let p = root.convert(event.locationInWindow, from: nil)
             if !self.searchWell.frameIn(root).contains(p) && !self.resultsCard.frame.contains(p) {
+                self.cancelSearch()
                 self.hideResults()
             }
             return event
@@ -1489,8 +1431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         tf.isBordered = false
         tf.drawsBackground = false
         tf.focusRingType = .none
-        tf.alignment = .right
-        tf.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        tf.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         tf.textColor = .labelColor
         tf.usesSingleLineMode = true
         tf.cell?.isScrollable = true
@@ -1500,22 +1441,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         return tf
     }
 
-    private func makeCoordRow(title: String, field: NSTextField) -> NSView {
-        let row = NSView()
-        row.translatesAutoresizingMaskIntoConstraints = false
-        let label = makeLabel(title, size: 12.5, weight: .regular, color: .secondaryLabelColor)
-        label.setContentHuggingPriority(.required, for: .horizontal)
-        row.addSubview(label)
-        row.addSubview(field)
+    private func makeCoordCell(title: String, field: NSTextField) -> NSView {
+        let cell = NSView()
+        cell.translatesAutoresizingMaskIntoConstraints = false
+        let label = makeLabel(title, size: 11, weight: .regular, color: .panelSecondary)
+        cell.addSubview(label)
+        cell.addSubview(field)
         NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(equalToConstant: 36),
-            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            field.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
-            field.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-            field.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+            label.topAnchor.constraint(equalTo: cell.topAnchor, constant: 9),
+            field.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+            field.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 2),
         ])
-        return row
+        return cell
     }
 
     // MARK: - Map Camera, Providers & Annotations
@@ -1603,7 +1542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     private func refreshProviderUI() {
         providerButton?.update(title: currentMapProvider.shortName, symbol: currentMapProvider.symbolName)
-        privacyLabel?.stringValue = LocationUILogic.disclosureText(
+        searchWell?.toolTip = LocationUILogic.disclosureText(
             mapProvider: currentMapProvider,
             searchEngine: currentSearchEngine
         )
@@ -1760,7 +1699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         func addFieldRow(title: String, y: CGFloat, value: String, placeholder: String) -> NSTextField {
             let lbl = NSTextField(labelWithString: title)
             lbl.font = .systemFont(ofSize: 11.5, weight: .medium)
-            lbl.textColor = .secondaryLabelColor
+            lbl.textColor = .panelSecondary
             lbl.frame = NSRect(x: 0, y: y + 23, width: width, height: 16)
             container.addSubview(lbl)
 
@@ -1789,7 +1728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let subLabel = NSTextField(labelWithString: "子域 {s}（可选，逗号分隔）")
         subLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        subLabel.textColor = .secondaryLabelColor
+        subLabel.textColor = .panelSecondary
         subLabel.frame = NSRect(x: 0, y: 77, width: 250, height: 16)
         container.addSubview(subLabel)
 
@@ -1801,7 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let zoomLabel = NSTextField(labelWithString: "最大缩放级别")
         zoomLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        zoomLabel.textColor = .secondaryLabelColor
+        zoomLabel.textColor = .panelSecondary
         zoomLabel.frame = NSRect(x: 266, y: 77, width: width - 266, height: 16)
         container.addSubview(zoomLabel)
 
@@ -1813,7 +1752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let coordLabel = NSTextField(labelWithString: "坐标系")
         coordLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        coordLabel.textColor = .secondaryLabelColor
+        coordLabel.textColor = .panelSecondary
         coordLabel.frame = NSRect(x: 0, y: 26, width: width, height: 16)
         container.addSubview(coordLabel)
 
@@ -1867,7 +1806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     private func mapPadding() -> NSEdgeInsets {
         let wide = (window?.contentView?.bounds.width ?? 1120) > 560
-        return NSEdgeInsets(top: 44, left: wide ? 324 : 24, bottom: 44, right: 56)
+        return NSEdgeInsets(top: 44, left: wide ? panelWidth + 28 : 24, bottom: 44, right: 56)
     }
 
     private func centerMap(on point: LocationPoint, spanMeters: CLLocationDistance? = nil, animated: Bool) {
@@ -1879,21 +1818,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             let currentLatMeters = mapView.region.span.latitudeDelta * 111_000
             meters = (currentLatMeters > 500 && currentLatMeters < defaultSpanMeters) ? currentLatMeters : defaultSpanMeters
         }
-        let region = MKCoordinateRegion(center: coord, latitudinalMeters: meters, longitudinalMeters: meters)
-        let topLeft = MKMapPoint(CLLocationCoordinate2D(
-            latitude: min(85, region.center.latitude + region.span.latitudeDelta / 2),
-            longitude: region.center.longitude - region.span.longitudeDelta / 2
-        ))
-        let bottomRight = MKMapPoint(CLLocationCoordinate2D(
-            latitude: max(-85, region.center.latitude - region.span.latitudeDelta / 2),
-            longitude: region.center.longitude + region.span.longitudeDelta / 2
-        ))
-        let rect = MKMapRect(
-            x: min(topLeft.x, bottomRight.x),
-            y: min(topLeft.y, bottomRight.y),
-            width: abs(bottomRight.x - topLeft.x),
-            height: abs(bottomRight.y - topLeft.y)
-        )
+        // Worked out in map points, because degrees jump at 180° and the map itself ends at 85° north and south.
+        let center = MKMapPoint(CLLocationCoordinate2D(latitude: min(85, max(-85, coord.latitude)), longitude: coord.longitude))
+        let side = meters * MKMapPointsPerMeterAtLatitude(center.coordinate.latitude)
+        let rect = MKMapRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
         mapView.setVisibleMapRect(rect, edgePadding: mapPadding(), animated: animated)
     }
 
@@ -1936,6 +1864,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         return true
     }
 
+    /// The hint has done its job once a place was picked on the map.
+    private func hideMapHint() {
+        defaults.set(true, forKey: "hasPickedOnMap")
+        instructionPill.isHidden = true
+    }
+
     @objc private func handleMapClick(_ recognizer: NSClickGestureRecognizer) {
         guard !busy, recognizer.state == .ended else { return }
         let pt = recognizer.location(in: mapView)
@@ -1952,6 +1886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             fly: false,
             persist: true
         )
+        hideMapHint()
     }
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
@@ -1994,6 +1929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     fly: false,
                     persist: true
                 )
+                hideMapHint()
             }
         default:
             break
@@ -2006,7 +1942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     func mapViewDidFailLoadingMap(_ mapView: MKMapView, withError error: Error) {
         guard !currentMapProvider.usesTileOverlay else { return }
-        offlineLabel.stringValue = "地图暂时无法加载。你仍可以输入坐标、粘贴分享链接或切换地图提供商。"
+        offlineLabel.stringValue = "地图暂时无法加载，请检查网络或切换地图提供商。"
         offlineBanner.isHidden = false
     }
 
@@ -2017,15 +1953,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     // MARK: - Selection, Status, Favorites Bar, Records & Toast
 
+    private func sameCoordinates(_ a: LocationPoint, _ b: LocationPoint) -> Bool {
+        a.formattedLat == b.formattedLat && a.formattedLon == b.formattedLon
+    }
+
     private func applySelectionToUI(_ point: LocationPoint, moveMap: Bool, fly: Bool, persist: Bool, resetStatus: Bool = true) {
         guard point.isValid else { return }
-        let changed = abs(selected.lat - point.lat) > 1e-9 || abs(selected.lon - point.lon) > 1e-9
+        // A lookup that is still running must not replace this newer choice.
+        cancelSearch()
+        hideResults()
+        // Compared as shown: applying reads the rounded fields, which must not count as another place.
+        let changed = !sameCoordinates(selected, point)
         selected = point
 
         activeAnnotation.coordinate = toMapCoordinate(point)
         activeAnnotation.title = point.name
-        locationTitleLabel.stringValue = point.name
+        let title = PlaceTitle(point.name)
+        locationTitleLabel.stringValue = title.main
         locationTitleLabel.toolTip = point.name
+        locationSubtitleLabel.stringValue = title.detail ?? "所选位置"
         latField.stringValue = point.formattedLat
         lonField.stringValue = point.formattedLon
         inputErrorLabel.isHidden = true
@@ -2036,6 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         if changed {
             resolvedGeocodedISO = nil
+            resolvedTimeZoneID = nil
             refreshCountrySyncUI()
             scheduleCountryGeocode(for: point)
         }
@@ -2063,7 +2010,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         return parsed
     }
 
+    private func showResult(_ status: StatusMessage) {
+        setStatus(status)
+        resultStatus = status
+        updateCheckButton()
+    }
+
     private func setStatus(_ status: StatusMessage) {
+        resultStatus = nil
+        checkButton.isHidden = true
         statusTitleLabel.stringValue = status.title
         statusDetailLabel.stringValue = status.detail
 
@@ -2071,14 +2026,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let showDetail: Bool
         switch status.tone {
         case .neutral:
-            statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-            statusTitleLabel.textColor = .secondaryLabelColor
-            statusDetailLabel.textColor = .secondaryLabelColor
-            showDetail = false
+            statusDot.layer?.backgroundColor = NSColor.panelTertiary.cgColor
+            statusTitleLabel.textColor = .labelColor
+            statusDetailLabel.textColor = .panelSecondary
+            showDetail = !status.detail.isEmpty
         case .busy:
             statusDot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
             statusTitleLabel.textColor = .labelColor
-            statusDetailLabel.textColor = .secondaryLabelColor
+            statusDetailLabel.textColor = .panelSecondary
             showDetail = true
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 1.0
@@ -2088,23 +2043,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             pulse.repeatCount = .infinity
             statusDot.layer?.add(pulse, forKey: "pulse")
         case .success:
-            statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            statusTitleLabel.textColor = .systemGreen
-            statusDetailLabel.textColor = .secondaryLabelColor
+            statusDot.layer?.backgroundColor = NSColor.panelGood.cgColor
+            statusTitleLabel.textColor = .panelGood
+            statusDetailLabel.textColor = .panelSecondary
             lastErrorStatus = nil
             showDetail = true
         case .error:
             statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-            statusTitleLabel.textColor = .systemRed
-            statusDetailLabel.textColor = .systemRed
+            statusTitleLabel.textColor = .panelBad
+            statusDetailLabel.textColor = .panelSecondary
             lastErrorStatus = status
             showDetail = true
         }
 
         if showDetail && !status.detail.isEmpty {
             statusDetailScroll.isHidden = false
-            let availableWidth = max(statusDetailScroll.contentSize.width, 244)
-            let attr = NSAttributedString(string: status.detail, attributes: [.font: NSFont.systemFont(ofSize: 11)])
+            let availableWidth = max(statusDetailScroll.contentSize.width, 270)
+            let attr = NSAttributedString(string: status.detail, attributes: [.font: NSFont.systemFont(ofSize: 12)])
             let measured = attr.boundingRect(with: NSSize(width: availableWidth, height: 1000), options: [.usesLineFragmentOrigin, .usesFontLeading])
             statusDetailHeightConstraint.constant = min(max(ceil(measured.height) + 4, 18), 96)
         } else {
@@ -2118,17 +2073,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     private func setBusy(_ value: Bool) {
         busy = value
+        if value {
+            // A reading that is still under way could otherwise arrive after the real location is back.
+            driftProbe?.cancel()
+            driftProbe = nil
+        }
         let coordsValid = inputErrorLabel.isHidden
         applyButton.isEnabled = !value && coordsValid
         applyButton.title = value ? "正在处理…" : "应用位置"
         restoreButton.isEnabled = !value
         restartButton.isEnabled = !value
+        checkButton.isEnabled = !value
+        restartRow.isEnabled = !value
         latField.isEnabled = !value
         lonField.isEnabled = !value
         searchField.isEnabled = !value
         clearSearchButton.isEnabled = !value
         providerButton.isEnabled = !value
         centerButton.isEnabled = !value
+        followIPButton.isEnabled = !value
         zoomInButton.isEnabled = !value
         zoomOutButton.isEnabled = !value
         compassButton.isEnabled = !value
@@ -2145,6 +2108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
         for case let chip as FavoriteChipButton in favoritesChipStack.arrangedSubviews {
             chip.isEnabled = !value
+        }
+        if value {
+            hideResults()
+        } else {
+            // After the caller has shown its own result.
+            DispatchQueue.main.async { [weak self] in self?.networkPathChanged() }
         }
         for case let row as InteractiveRowButton in recentListStack.arrangedSubviews {
             row.isEnabled = !value
@@ -2167,7 +2136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             .withSymbolConfiguration(cfg)
         img?.isTemplate = true
         favoriteHeaderButton.image = img
-        favoriteHeaderButton.contentTintColor = isFav ? .systemOrange : .secondaryLabelColor
+        favoriteHeaderButton.contentTintColor = isFav ? .systemYellow : .panelSecondary
         favoriteHeaderButton.toolTip = isFav ? "取消收藏" : "收藏并在地图上标记"
     }
 
@@ -2199,12 +2168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             favoritesChipStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        let hasFavs = !favorites.isEmpty
-        favoritesSection.isHidden = !hasFavs
-        favoritesDivider.isHidden = !hasFavs
+        favoritesScroll.isHidden = favorites.isEmpty
 
         for place in favorites {
-            let chip = FavoriteChipButton(title: place.name, active: place.matchesCoordinate(selected))
+            let chip = FavoriteChipButton(title: PlaceTitle(place.name).main, active: place.matchesCoordinate(selected))
             chip.identifier = NSUserInterfaceItemIdentifier(place.id)
             chip.isEnabled = !busy
             chip.menu = makePlaceContextMenu(for: place)
@@ -2232,8 +2199,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             recentListStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        recentListScroll.isHidden = savedPlaces.isEmpty
-        recentListHeightConstraint.constant = savedPlaces.isEmpty ? 0 : min(CGFloat(savedPlaces.count) * 44, 154)
         updateHeaderFavoriteAppearance()
 
         for place in savedPlaces {
@@ -2245,92 +2210,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 self.applySelectionToUI(place.point, moveMap: true, fly: true, persist: true)
             }
 
-            let leadingIcon = makeSymbolView(
-                place.isFavorite ? "star.fill" : "mappin",
-                size: 12,
-                weight: .semibold,
-                tint: place.isFavorite ? .systemOrange : .secondaryLabelColor
-            )
-            let nameLabel = makeLabel(place.name, size: 11.5, weight: .medium, color: .labelColor)
+            let title = PlaceTitle(place.name)
+            row.toolTip = place.name
+            row.setAccessibilityLabel(place.name)
+            let nameLabel = makeLabel(title.main, size: 13, weight: .regular, color: .labelColor)
             nameLabel.lineBreakMode = .byTruncatingTail
-            nameLabel.toolTip = place.name
-            let coordsLabel = makeLabel(place.shortPair, size: 10, weight: .regular, color: .tertiaryLabelColor)
-            coordsLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-
-            let pinBtn = GlassIconButton(
-                symbol: place.showPin ? "mappin.circle.fill" : "mappin.circle",
-                pointSize: 13,
-                weight: .medium,
-                tint: place.showPin ? .controlAccentColor : .tertiaryLabelColor,
-                tooltip: place.showPin ? "隐藏地图图钉" : "在地图上打图钉",
-                accessibilityLabel: place.showPin ? "隐藏地图图钉" : "在地图上打图钉",
-                hoverRadius: 6,
-                target: self,
-                action: #selector(rowTogglePin(_:))
-            )
-            pinBtn.identifier = NSUserInterfaceItemIdentifier(place.id)
-            pinBtn.isEnabled = !busy
+            let detailLabel = makeLabel(title.detail ?? place.shortPair, size: 11, weight: .regular, color: .panelSecondary)
+            detailLabel.lineBreakMode = .byTruncatingTail
+            for label in [nameLabel, detailLabel] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
 
             let favBtn = GlassIconButton(
                 symbol: place.isFavorite ? "star.fill" : "star",
                 pointSize: 12.5,
                 weight: .medium,
-                tint: place.isFavorite ? .systemOrange : .tertiaryLabelColor,
+                tint: place.isFavorite ? .systemYellow : .panelTertiary,
                 tooltip: place.isFavorite ? "取消收藏" : "收藏",
                 accessibilityLabel: place.isFavorite ? "取消收藏" : "收藏",
                 hoverRadius: 6,
                 target: self,
                 action: #selector(rowToggleFavorite(_:))
             )
-            favBtn.identifier = NSUserInterfaceItemIdentifier(place.id)
-            favBtn.isEnabled = !busy
-
-            let renameBtn = GlassIconButton(
-                symbol: "pencil",
-                pointSize: 12,
-                weight: .medium,
-                tint: .tertiaryLabelColor,
-                tooltip: "重命名",
-                accessibilityLabel: "重命名",
-                hoverRadius: 6,
-                target: self,
-                action: #selector(rowRename(_:))
+            let moreBtn = GlassIconButton(
+                symbol: "ellipsis", pointSize: 13, weight: .medium, tint: .panelSecondary,
+                tooltip: "更多：图钉、重命名、删除", accessibilityLabel: "更多操作", hoverRadius: 6,
+                target: self, action: #selector(rowShowMenu(_:))
             )
-            renameBtn.identifier = NSUserInterfaceItemIdentifier(place.id)
-            renameBtn.isEnabled = !busy
+            for button in [favBtn, moreBtn] {
+                button.identifier = NSUserInterfaceItemIdentifier(place.id)
+                button.isEnabled = !busy
+            }
 
-            row.addSubview(leadingIcon)
-            row.addSubview(nameLabel)
-            row.addSubview(coordsLabel)
-            row.addSubview(pinBtn)
-            row.addSubview(favBtn)
-            row.addSubview(renameBtn)
+            for view in [nameLabel, detailLabel, favBtn, moreBtn] { row.addSubview(view) }
             NSLayoutConstraint.activate([
-                row.heightAnchor.constraint(equalToConstant: 42),
-                leadingIcon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 6),
-                leadingIcon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-
-                renameBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -4),
-                renameBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                renameBtn.widthAnchor.constraint(equalToConstant: 22),
-                renameBtn.heightAnchor.constraint(equalToConstant: 22),
-
-                favBtn.trailingAnchor.constraint(equalTo: renameBtn.leadingAnchor, constant: -2),
+                row.heightAnchor.constraint(equalToConstant: 44),
+                nameLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
+                nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: favBtn.leadingAnchor, constant: -6),
+                nameLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 6),
+                detailLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+                detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: favBtn.leadingAnchor, constant: -6),
+                detailLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 1),
+                moreBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -4),
+                moreBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                moreBtn.widthAnchor.constraint(equalToConstant: 26),
+                moreBtn.heightAnchor.constraint(equalToConstant: 26),
+                favBtn.trailingAnchor.constraint(equalTo: moreBtn.leadingAnchor),
                 favBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                favBtn.widthAnchor.constraint(equalToConstant: 22),
-                favBtn.heightAnchor.constraint(equalToConstant: 22),
-
-                pinBtn.trailingAnchor.constraint(equalTo: favBtn.leadingAnchor, constant: -2),
-                pinBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                pinBtn.widthAnchor.constraint(equalToConstant: 22),
-                pinBtn.heightAnchor.constraint(equalToConstant: 22),
-
-                nameLabel.leadingAnchor.constraint(equalTo: leadingIcon.trailingAnchor, constant: 7),
-                nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: pinBtn.leadingAnchor, constant: -4),
-                nameLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 5),
-                coordsLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-                coordsLabel.trailingAnchor.constraint(lessThanOrEqualTo: pinBtn.leadingAnchor, constant: -4),
-                coordsLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
+                favBtn.widthAnchor.constraint(equalToConstant: 26),
+                favBtn.heightAnchor.constraint(equalToConstant: 26),
             ])
             recentListStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: recentListStack.widthAnchor).isActive = true
@@ -2340,21 +2266,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     private func toggleRecents() {
         recentsExpanded.toggle()
+        let symbol = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        let image = NSImage(systemSymbolName: recentsExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(symbol)
+        image?.isTemplate = true
+        recentChevron.image = image
+        // The card takes its new size at once: animating it made the blurred background shoot out above the card and slide back.
+        recentDisclosureBody.isHidden = !recentsExpanded
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard recentsExpanded, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        recentDisclosureBody.alphaValue = 0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
-            ctx.allowsImplicitAnimation = true
-            recentDisclosureBody.isHidden = !recentsExpanded
-            let sym = recentsExpanded ? "chevron.down" : "chevron.right"
-            let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-            img?.isTemplate = true
-            recentChevron.image = img
-            inspectorCard.layoutSubtreeIfNeeded()
+            recentDisclosureBody.animator().alphaValue = 1
         }
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, undo: Bool = false) {
         toastTimer?.cancel()
+        toastGeneration += 1
+        let generation = toastGeneration
+        toastUndoButton.isHidden = !undo
+        toastTrailing.constant = undo ? -(15 + toastUndoButton.intrinsicContentSize.width + 10) : -15
         toastLabel.stringValue = text
         toastPill.alphaValue = 0
         toastPill.isHidden = false
@@ -2368,11 +2300,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 ctx.duration = 0.22
                 self.toastPill.animator().alphaValue = 0
             }, completionHandler: { [weak self] in
-                self?.toastPill.isHidden = true
+                // A newer message may have appeared while this one faded out.
+                guard let self, self.toastGeneration == generation else { return }
+                self.toastPill.isHidden = true
             })
         }
         toastTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (undo ? 8 : 2.5), execute: work)
     }
 
     // MARK: - Search Results Popover
@@ -2382,7 +2316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             resultsStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        let label = makeWrappingLabel(text, size: 11.5, color: .secondaryLabelColor)
+        let label = makeWrappingLabel(text, size: 11.5, color: .panelSecondary)
         let wrap = NSView()
         wrap.translatesAutoresizingMaskIntoConstraints = false
         wrap.addSubview(label)
@@ -2401,31 +2335,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         resultsCard.isHidden = false
     }
 
-    private func showSearchResults(_ items: [SearchResultItem], error: String? = nil) {
+    /// `appleQuery` is the text Apple Maps was asked for. Apple may answer with a wider area, such as the city for a missing school.
+    private func showSearchResults(_ items: [SearchResultItem], error: String? = nil, source: MapSearchEngine? = nil, appleQuery: String? = nil) {
         if let error {
             showResultsMessage(error)
+            return
+        }
+        if let appleQuery {
+            let found = items.contains { LocationUILogic.resultMatches(name: $0.name, detail: $0.detail, query: appleQuery) }
+            presentResults(items.prefix(5).map(SearchRow.place) + [.openStreetMap(appleQuery)],
+                           note: found ? "地点搜索由 Apple 地图提供" : items.isEmpty ? "Apple 地图没有找到这个地点" : "Apple 地图没有同名地点，以上是相近结果")
             return
         }
         guard !items.isEmpty else {
             showResultsMessage("没有找到地点。试试更完整的城市、地址，或直接粘贴高德分享链接。")
             return
         }
+        presentResults(items.map(SearchRow.place), note: "地点搜索由 \((source ?? currentSearchEngine).displayName) 提供")
+    }
+
+    private func presentResults(_ rows: [SearchRow], note: String) {
         resultsStack.arrangedSubviews.forEach {
             resultsStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
 
         var totalHeight: CGFloat = 12
-        for item in items {
-            let row = InteractiveRowButton(cornerRadius: 10, highlightAccent: true)
-            row.onClick = { [weak self] in
-                guard let self, !self.busy else { return }
-                let point = LocationPoint(lat: item.lat, lon: item.lon, name: item.name)
-                self.applySelectionToUI(point, moveMap: true, fly: true, persist: true)
-                self.hideResults()
-                self.searchField.stringValue = item.name
-                self.updateSearchAccessoryVisibility()
+        for entry in rows {
+            let item: (name: String, detail: String)
+            switch entry {
+            case .place(let place): item = (place.name, place.detail)
+            case .saved(let place):
+                let title = PlaceTitle(place.name)
+                item = (title.main, "位置记录 · " + (title.detail ?? place.shortPair))
+            case .suggestion(let completion): item = (completion.title, completion.subtitle)
+            case .openStreetMap(let query): item = ("搜索「\(query)」", "改用 OpenStreetMap 查找")
             }
+            let row = InteractiveRowButton(cornerRadius: 10, highlightAccent: true)
+            row.setAccessibilityLabel(item.name)
+            row.onClick = { [weak self] in self?.pickSearchRow(entry) }
             let nameLabel = makeLabel(item.name, size: 12.5, weight: .medium, color: .labelColor)
             nameLabel.lineBreakMode = .byTruncatingTail
             row.addSubview(nameLabel)
@@ -2439,7 +2387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 ])
                 totalHeight += 38
             } else {
-                let detailLabel = makeLabel(item.detail, size: 10.5, weight: .regular, color: .secondaryLabelColor)
+                let detailLabel = makeLabel(item.detail, size: 10.5, weight: .regular, color: .panelSecondary)
                 detailLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(detailLabel)
                 NSLayoutConstraint.activate([
@@ -2457,7 +2405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             row.widthAnchor.constraint(equalTo: resultsStack.widthAnchor, constant: -12).isActive = true
         }
 
-        let credit = makeLabel("地点搜索由 \(currentSearchEngine.displayName) 提供", size: 9.5, weight: .regular, color: .tertiaryLabelColor)
+        let credit = makeLabel(note, size: 9.5, weight: .regular, color: .panelTertiary)
         let creditWrap = NSView()
         creditWrap.translatesAutoresizingMaskIntoConstraints = false
         creditWrap.addSubview(credit)
@@ -2475,9 +2423,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         resultsCard.isHidden = false
     }
 
-    private func hideResults() { resultsCard.isHidden = true }
+    private func pickSearchRow(_ row: SearchRow) {
+        guard !busy else { return }
+        switch row {
+        case .place(let item):
+            pickSearchResult(item)
+        case .saved(let place):
+            pickSearchResult(SearchResultItem(name: place.name, detail: "", lat: place.lat, lon: place.lon))
+        case .suggestion(let completion):
+            cancelSearch()
+            searchField.stringValue = completion.title
+            showResultsMessage("正在查找「\(completion.title)」…")
+            startAppleSearch(MKLocalSearch.Request(completion: completion), fallbackName: completion.title) { [weak self] items in
+                if items.count == 1 { self?.pickSearchResult(items[0]) } else { self?.showSearchResults(items, appleQuery: completion.title) }
+            }
+        case .openStreetMap(let query):
+            cancelSearch()
+            searchField.stringValue = query
+            showResultsMessage("正在 OpenStreetMap 中搜索「\(query)」…")
+            performNominatimSearch(query)
+        }
+    }
+
+    private func pickSearchResult(_ item: SearchResultItem) {
+        cancelSearch()
+        hideResults()
+        applySelectionToUI(LocationPoint(lat: item.lat, lon: item.lon, name: item.name), moveMap: true, fly: true, persist: true)
+        searchField.stringValue = PlaceTitle(item.name).main
+        updateSearchAccessoryVisibility()
+        window.makeFirstResponder(nil)
+    }
+
+    // MARK: - Suggestions while typing
+
+    /// Saved places match on this Mac. Apple's suggestions are only asked for when Apple Maps is the chosen
+    /// search service; Nominatim's usage policy forbids autocomplete.
+    private func updateSuggestions() {
+        stopSuggestions()
+        // While an input method is composing, the field holds unfinished letters rather than a place name.
+        guard !busy, (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+              case .placeName(let query) = LocationUILogic.classifySearchQuery(searchField.stringValue) else { return }
+        suggestionQuery = query
+        presentSuggestions([])
+        guard currentSearchEngine == .appleMaps else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.suggestionQuery == query else { return }
+            // Setting the same text again brings no new answer.
+            if self.answeredSuggestionQuery == query {
+                self.showSuggestionAnswer()
+            } else {
+                // A cancelled or failed lookup of the same text is only repeated after a different one.
+                if self.suggestionCompleter.queryFragment == query { self.suggestionCompleter.queryFragment = "" }
+                self.suggestionCompleter.queryFragment = query
+            }
+        }
+        suggestionTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func stopSuggestions() {
+        suggestionTimer?.cancel()
+        suggestionTimer = nil
+        suggestionQuery = nil
+        suggestionCompleter.cancel()
+    }
+
+    private func presentSuggestions(_ completions: [MKLocalSearchCompletion]) {
+        guard let query = suggestionQuery else { return }
+        let rows = LocationUILogic.matchingPlaces(savedPlaces, query: query).prefix(3).map(SearchRow.saved)
+            + completions.prefix(6).map(SearchRow.suggestion)
+        guard !rows.isEmpty else {
+            resultsCard.isHidden = true
+            return
+        }
+        presentResults(rows, note: completions.isEmpty ? "来自本机位置记录，按回车搜索更多" : "联想由 Apple 地图提供，按回车搜索更多")
+    }
+
+    func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        guard completer.queryFragment == suggestionQuery else { return }
+        answeredSuggestionQuery = suggestionQuery
+        showSuggestionAnswer()
+    }
+
+    private func showSuggestionAnswer() {
+        let results = suggestionCompleter.results
+        if results.isEmpty { offerOpenStreetMap() } else { presentSuggestions(results) }
+    }
+
+    func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+        // Suggestions are optional: local matches stay, and Return still searches and reports errors.
+        guard completer.queryFragment == suggestionQuery, (error as? MKError)?.code == .placemarkNotFound else { return }
+        offerOpenStreetMap()
+    }
+
+    private func offerOpenStreetMap() {
+        guard let query = suggestionQuery else { return }
+        presentResults(LocationUILogic.matchingPlaces(savedPlaces, query: query).prefix(3).map(SearchRow.saved) + [.openStreetMap(query)],
+                       note: "Apple 地图没有联想结果")
+    }
+
+    private func hideResults() {
+        stopSuggestions()
+        resultsCard.isHidden = true
+    }
 
     private func cancelSearch() {
+        stopSuggestions()
         activeLocalSearch?.cancel()
         activeLocalSearch = nil
         activeSearchTask?.cancel()
@@ -2522,6 +2573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             updateSearchAccessoryVisibility()
             cancelSearch()
             hideResults()
+            updateSuggestions()
         } else if field === latField || field === lonField {
             _ = validateCoordinateInputs()
         }
@@ -2587,7 +2639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     @objc func zoomIn() {
         guard !busy else { return }
         let cam = mapView.camera.copy() as! MKMapCamera
-        cam.centerCoordinateDistance = max(250, cam.centerCoordinateDistance * 0.5)
+        cam.centerCoordinateDistance = max(50, cam.centerCoordinateDistance * 0.5)
         mapView.setCamera(cam, animated: true)
     }
 
@@ -2613,6 +2665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     @objc func toggleHeaderFavorite() {
         guard !busy else { return }
+        let selected = self.selected // a late link or search result may change it while the name is typed
         let existing = savedPlaces.first(where: { $0.matchesCoordinate(selected) })
         let willFavorite = !(existing?.isFavorite ?? false)
         let isGenericName = (selected.name == "地图选点" || selected.name == "坐标选点")
@@ -2632,12 +2685,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 guard let self, response == .alertFirstButtonReturn else { return }
                 let (next, item) = LocationUILogic.toggleFavorite(
                     in: self.savedPlaces,
-                    for: self.selected,
+                    for: selected,
                     customName: field.stringValue
                 )
                 self.savedPlaces = next
                 self.persistSavedPlaces()
-                self.applySelectionToUI(item.point, moveMap: false, fly: false, persist: true, resetStatus: false)
+                if self.sameCoordinates(selected, self.selected) {
+                    self.applySelectionToUI(item.point, moveMap: false, fly: false, persist: true, resetStatus: false)
+                }
                 self.renderSavedPlacesUI()
                 self.showToast("已收藏「\(item.name)」并在地图标记")
             }
@@ -2651,19 +2706,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         showToast(item.isFavorite ? "已收藏「\(item.name)」并在地图标记" : "已取消收藏")
     }
 
-    @objc func rowTogglePin(_ sender: NSButton) {
-        guard !busy, let id = sender.identifier?.rawValue else { return }
-        togglePinForPlace(id: id)
-    }
-
     @objc func rowToggleFavorite(_ sender: NSButton) {
         guard !busy, let id = sender.identifier?.rawValue else { return }
         toggleFavoriteForPlace(id: id)
     }
 
-    @objc func rowRename(_ sender: NSButton) {
-        guard !busy, let id = sender.identifier?.rawValue else { return }
-        promptRenamePlace(id: id)
+    @objc func rowShowMenu(_ sender: NSButton) {
+        guard let place = savedPlaces.first(where: { $0.id == sender.identifier?.rawValue }) else { return }
+        makePlaceContextMenu(for: place).popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     @objc func menuSelectPlace(_ sender: NSMenuItem) {
@@ -2689,10 +2739,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     @objc func menuDeletePlace(_ sender: NSMenuItem) {
         guard !busy, let id = sender.representedObject as? String else { return }
+        guard let index = savedPlaces.firstIndex(where: { $0.id == id }) else { return }
+        let place = savedPlaces[index]
         savedPlaces = LocationUILogic.removePlace(in: savedPlaces, id: id)
         persistSavedPlaces()
         renderSavedPlacesUI()
-        showToast("已删除该记录")
+        // Also reachable with ⌘Z after the message is gone.
+        let entry = DeletionUndo(place: place, index: index)
+        deletionUndos.append(entry)
+        window.undoManager?.registerUndo(withTarget: entry) { [weak self] in self?.undoDeletion($0) }
+        showToast("已删除「\(place.name)」", undo: true)
+    }
+
+    private func undoDeletion(_ entry: DeletionUndo) {
+        deletionUndos.removeAll { $0 === entry }
+        let restored = LocationUILogic.restorePlace(entry.place, at: entry.index, in: savedPlaces)
+        guard restored != savedPlaces else { return showToast("这个位置已经重新保存过") }
+        savedPlaces = restored
+        persistSavedPlaces()
+        renderSavedPlacesUI()
+        showToast("已恢复「\(entry.place.name)」")
+    }
+
+    @objc func toastUndoClicked() {
+        guard let entry = deletionUndos.last else { return }
+        window.undoManager?.removeAllActions(withTarget: entry)
+        undoDeletion(entry)
     }
 
     private func togglePinForPlace(id: String) {
@@ -2749,24 +2821,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     @objc func applyClicked() {
-        guard !busy else { return }
+        guard !busy, window.attachedSheet == nil else { return }
         window.makeFirstResponder(nil)
         guard let point = validateCoordinateInputs() else { return }
+        // A late search or link result must not replace the place that is being confirmed.
+        cancelSearch()
         let coordsChanged = point.formattedLat != selected.formattedLat || point.formattedLon != selected.formattedLon
         applySelectionToUI(point, moveMap: coordsChanged, fly: true, persist: true, resetStatus: false)
         authorize("apply", point: point)
     }
 
     @objc func restoreClicked() {
-        guard !busy else { return }
+        guard !busy, window.attachedSheet == nil else { return }
         authorize("restore", point: selected)
     }
 
     @objc func restartClicked() {
-        guard !busy else { return }
+        guard !busy, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "立即重启这台 Mac？"
-        alert.informativeText = "新的定位设置或恢复操作需重启后才会生效。系统将以常规方式关闭各应用并重启，请先保存未保存的工作。\n\n首次使用「一键重启」时，macOS 可能会请求允许本应用控制登录窗口以发起重启。"
+        alert.informativeText = "定位和国家码通常会自动生效。只有系统地区，以及没能自动刷新的项目，才需要重启。系统将以常规方式关闭各应用并重启，请先保存未保存的工作。\n\n首次使用「一键重启」时，macOS 可能会请求允许本应用控制登录窗口以发起重启。"
         alert.addButton(withTitle: "立即重启")
         alert.addButton(withTitle: "取消")
         alert.beginSheetModal(for: window) { [weak self] response in
@@ -2790,9 +2864,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
     }
 
-    private func setRestartRecommended(_ value: Bool) {
+    private func pendingRestart() -> Set<PendingRestart> {
+        PendingRestart.load(defaults.dictionary(forKey: "pendingRestart"), bootTime: SystemActions.bootTime())
+    }
+
+    private func rememberPendingRestart(_ item: PendingRestart) {
+        defaults.set(PendingRestart.stored(pendingRestart().union([item]), date: Date()), forKey: "pendingRestart")
+    }
+
+    private func setRestartRecommended(_ requested: Bool) {
+        let value = requested || !pendingRestart().isEmpty
         restartRecommended = value
-        GlassButtonFactory.styleRestartButton(restartButton, applyButton: applyButton, emphasized: value)
+        // Once something was written, restarting is the next step, so it takes over the accent.
+        restartButton.isHidden = !value
+        applyButton.pillStyle = value ? .secondary : .primaryAccent
     }
 
     @objc func clearHistoryClicked() {
@@ -2800,12 +2885,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         confirmClearHistory()
     }
 
-    @objc func about() {
-        if activeAboutSheet != nil { return }
+    // MARK: - About & updates
 
-        let sheetWidth: CGFloat = 372
+    enum UpdateState {
+        case idle
+        case checking
+        case message(String)
+        case upToDate
+        case available(AppRelease)
+        case downloading(AppRelease, Double)
+        case installing
+        case failed(String, AppRelease?)
+    }
+
+    @objc func about() {
+        if activeAboutSheet != nil || activeDiagnosticsSheet != nil { return }
+
+        let sheetWidth: CGFloat = 320
+        let contentWidth = sheetWidth - 48
         let sheet = ClosableSheetWindow(
-            contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 476),
+            contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 320),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -2817,158 +2916,267 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let root = NSVisualEffectView()
         root.translatesAutoresizingMaskIntoConstraints = false
-        root.material = .popover
+        root.material = .windowBackground
         root.blendingMode = .behindWindow
         root.state = .active
-
-        let stack = NSStackView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 20, right: 24)
 
         let iconView = NSImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.image = NSApp.applicationIconImage
         iconView.imageScaling = .scaleProportionallyUpOrDown
-        NSLayoutConstraint.activate([
-            iconView.widthAnchor.constraint(equalToConstant: 56),
-            iconView.heightAnchor.constraint(equalToConstant: 56),
-        ])
 
         let titleLabel = makeLabel("MacGPS", size: 19, weight: .bold, color: .labelColor)
-        let subtitleLabel = makeLabel("Mac位置修改 \(appVersionString)（测试版） · macOS 原生模拟定位工具", size: 11.5, weight: .medium, color: .secondaryLabelColor)
+        let versionLabel = makeLabel("版本 \(appVersionString)", size: 12, weight: .medium, color: .panelSecondary)
 
-        let descLabel = makeWrappingLabel(
-            "当前底图：\(currentMapProvider.name) · 搜索：\(currentSearchEngine.shortName)\n测试版新增：海外地区同步（智能防黑格预检）、一键系统地区切换、代理 TUN 与地图瓦片诊断。",
-            size: 11.5,
-            color: .secondaryLabelColor
+        // Fixed height for two lines, so the sheet does not jump between states.
+        let status = makeWrappingLabel("", size: 12, color: .panelSecondary)
+        status.alignment = .center
+        status.maximumNumberOfLines = 3
+        updateStatusLabel = status
+        let update = GlassPillButton(
+            title: "检查更新", style: .primaryAccent, height: 34, fontSize: 13, target: self, action: #selector(updateButtonClicked)
         )
-        descLabel.alignment = .center
+        updateButton = update
 
-        let starButton = GlassPillButton(
-            title: "一键给项目标 Star",
-            symbol: "star.fill",
-            style: .primaryAccent,
-            height: 36,
-            fontSize: 13,
-            target: self,
-            action: #selector(starProjectClicked)
+        let releasesButton = GlassPillButton(
+            title: "查看发布", style: .secondary, height: 30, fontSize: 12, target: self, action: #selector(openReleasesClicked)
         )
-        starButton.toolTip = projectGitHubURL.absoluteString
-
-        let sep1 = HairlineView()
-
-        let contactTitle = makeLabel("联系作者", size: 13, weight: .semibold, color: .labelColor)
-        let contactHint = makeLabel("微信扫码联系作者，反馈问题或获取更新", size: 11, weight: .regular, color: .secondaryLabelColor)
-
-        let qrCard = NSView()
-        qrCard.translatesAutoresizingMaskIntoConstraints = false
-        qrCard.wantsLayer = true
-        qrCard.layer?.backgroundColor = NSColor.white.cgColor
-        qrCard.layer?.cornerRadius = 14
-        qrCard.layer?.cornerCurve = .continuous
-        qrCard.layer?.borderWidth = 0.75
-        qrCard.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
-        qrCard.layer?.shadowColor = NSColor.black.cgColor
-        qrCard.layer?.shadowOpacity = 0.12
-        qrCard.layer?.shadowRadius = 8
-        qrCard.layer?.shadowOffset = CGSize(width: 0, height: -2)
-
-        let qrImageView = NSImageView()
-        qrImageView.translatesAutoresizingMaskIntoConstraints = false
-        qrImageView.imageScaling = .scaleProportionallyUpOrDown
-        if let qrURL = Bundle.main.url(forResource: "AuthorQR", withExtension: "png"),
-           let qrImg = NSImage(contentsOf: qrURL) {
-            qrImageView.image = qrImg
-        }
-        qrImageView.setAccessibilityLabel("联系作者二维码")
-        qrCard.addSubview(qrImageView)
-        NSLayoutConstraint.activate([
-            qrCard.widthAnchor.constraint(equalToConstant: 156),
-            qrCard.heightAnchor.constraint(equalToConstant: 156),
-            qrImageView.leadingAnchor.constraint(equalTo: qrCard.leadingAnchor, constant: 6),
-            qrImageView.trailingAnchor.constraint(equalTo: qrCard.trailingAnchor, constant: -6),
-            qrImageView.topAnchor.constraint(equalTo: qrCard.topAnchor, constant: 6),
-            qrImageView.bottomAnchor.constraint(equalTo: qrCard.bottomAnchor, constant: -6),
-        ])
-
-        let sep2 = HairlineView()
+        releasesButton.toolTip = ReleaseFeed.pageURL.absoluteString
+        let closeButton = GlassPillButton(
+            title: "关闭", style: .secondary, height: 30, fontSize: 12, target: self, action: #selector(closeAboutSheet)
+        )
+        let buttonRow = NSStackView(views: [releasesButton, closeButton])
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+        buttonRow.distribution = .fillEqually
+        buttonRow.spacing = 8
 
         let creditLabel = makeWrappingLabel(
-            "MIT 开源协议 · 基于 FOJGF/macos-simulated-location\nmacOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            size: 10,
-            color: .tertiaryLabelColor
+            "MIT 开源协议，基于 chuupiAye/macgps\n与 FOJGF/macos-simulated-location", size: 11, color: .panelSecondary
         )
         creditLabel.alignment = .center
 
-        let closeButton = GlassPillButton(
-            title: "知道了",
-            style: .secondary,
-            height: 32,
-            fontSize: 12.5,
-            target: self,
-            action: #selector(closeAboutSheet)
-        )
-
-        stack.addArrangedSubview(iconView)
-        stack.addArrangedSubview(titleLabel)
-        stack.addArrangedSubview(subtitleLabel)
-        stack.addArrangedSubview(descLabel)
-        stack.addArrangedSubview(starButton)
-        stack.addArrangedSubview(sep1)
-        stack.addArrangedSubview(contactTitle)
-        stack.addArrangedSubview(contactHint)
-        stack.addArrangedSubview(qrCard)
-        stack.addArrangedSubview(sep2)
-        stack.addArrangedSubview(creditLabel)
-        stack.addArrangedSubview(closeButton)
-
-        stack.setCustomSpacing(8, after: iconView)
+        let stack = NSStackView(views: [iconView, titleLabel, versionLabel, status, update, buttonRow, creditLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 18, right: 24)
         stack.setCustomSpacing(2, after: titleLabel)
-        stack.setCustomSpacing(10, after: subtitleLabel)
-        stack.setCustomSpacing(12, after: descLabel)
-        stack.setCustomSpacing(14, after: starButton)
-        stack.setCustomSpacing(12, after: sep1)
-        stack.setCustomSpacing(2, after: contactTitle)
-        stack.setCustomSpacing(10, after: contactHint)
-        stack.setCustomSpacing(14, after: qrCard)
-        stack.setCustomSpacing(10, after: sep2)
-        stack.setCustomSpacing(12, after: creditLabel)
+        stack.setCustomSpacing(12, after: versionLabel)
+        stack.setCustomSpacing(14, after: buttonRow)
 
         root.addSubview(stack)
         sheet.contentView = root
-        let contentWidth = sheetWidth - 48
         NSLayoutConstraint.activate([
             root.widthAnchor.constraint(equalToConstant: sheetWidth),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            descLabel.widthAnchor.constraint(equalToConstant: contentWidth),
-            starButton.widthAnchor.constraint(equalToConstant: contentWidth),
-            sep1.widthAnchor.constraint(equalToConstant: contentWidth),
-            sep2.widthAnchor.constraint(equalToConstant: contentWidth),
+            iconView.widthAnchor.constraint(equalToConstant: 56),
+            iconView.heightAnchor.constraint(equalToConstant: 56),
+            status.widthAnchor.constraint(equalToConstant: contentWidth),
+            status.heightAnchor.constraint(equalToConstant: 48),
+            update.widthAnchor.constraint(equalToConstant: contentWidth),
+            buttonRow.widthAnchor.constraint(equalToConstant: contentWidth),
             creditLabel.widthAnchor.constraint(equalToConstant: contentWidth),
-            closeButton.widthAnchor.constraint(equalToConstant: 128),
         ])
-
-        let fitted = root.fittingSize
-        sheet.setContentSize(NSSize(width: sheetWidth, height: max(460, ceil(fitted.height))))
+        sheet.setContentSize(NSSize(width: sheetWidth, height: ceil(root.fittingSize.height)))
+        sheet.preventsApplicationTerminationWhenModal = false
         activeAboutSheet = sheet
+        if case .available = updateState { renderUpdateState() } else { checkForUpdates(automatic: false) }
         window.beginSheet(sheet) { [weak self] _ in
             self?.activeAboutSheet = nil
         }
     }
 
-    @objc private func starProjectClicked() {
-        NSWorkspace.shared.open(projectGitHubURL)
-        showToast("已打开 GitHub 仓库，感谢点 Star！")
+    private func renderUpdateState() {
+        if case .available(let release) = updateState {
+            defaults.set(release.version, forKey: "availableUpdate")
+            updateDot.isHidden = false
+        }
+        if case .upToDate = updateState {
+            defaults.removeObject(forKey: "availableUpdate")
+            updateDot.isHidden = true
+        }
+        guard let status = updateStatusLabel, let button = updateButton else { return }
+        let text: String
+        var color = NSColor.panelSecondary
+        var title = "检查更新"
+        var enabled = true
+        switch updateState {
+        case .idle:
+            text = ""
+        case .checking:
+            text = "正在检查更新…"
+            enabled = false
+        case .message(let message):
+            text = message
+        case .upToDate:
+            text = "✓ 已是最新版本"
+            color = .panelGood
+        case .available(let release):
+            let sample = AppUpdater.isSimulated ? "（预览演示）" : ""
+            text = release.package == nil
+                ? "发现新版本 \(release.version)\(sample)\n此版本无法自动校验，请手动下载"
+                : "发现新版本 \(release.version)\(sample)\n更新后 App 会自动重新打开"
+            color = .labelColor
+            title = release.package == nil ? "前往下载" : "一键更新"
+        case .downloading(_, let fraction):
+            text = "正在下载… \(Int(fraction * 100))%"
+            title = "取消"
+        case .installing:
+            text = "正在校验并安装…"
+            enabled = false
+        case .failed(let message, let release):
+            text = message
+            color = .panelBad
+            title = release == nil ? "重新检查" : "重试"
+        }
+        status.stringValue = text
+        status.textColor = color
+        button.title = title
+        button.isEnabled = enabled
+    }
+
+    /// Automatic checks run at most once a day and stay silent unless there is something new.
+    private func checkForUpdates(automatic: Bool) {
+        if automatic {
+            let last = defaults.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+            // Between two checks the dot of an update found earlier stays, unless it has been installed.
+            if let found = defaults.string(forKey: "availableUpdate").flatMap(AppVersion.init), let current = AppVersion(appVersionString), found > current {
+                updateDot.isHidden = false
+            }
+            guard abs(last.timeIntervalSinceNow) > 86_400 else { return }
+        }
+        switch updateState {
+        case .checking, .downloading, .installing:
+            renderUpdateState()
+            return
+        default: break
+        }
+        updateState = .checking
+        renderUpdateState()
+        AppUpdater.fetchReleases(session: searchSession, userAgent: appAgent) { [weak self] data, status in
+            let outcome = ReleaseFeed.evaluate(data: data, status: status, current: appVersionString)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch outcome {
+                case .noRelease: self.updateState = .message("GitHub 上还没有发布版本")
+                case .upToDate: self.updateState = .upToDate
+                case .available(let release): self.updateState = .available(release)
+                case .failed(let message): self.updateState = .failed(message, nil)
+                }
+                if case .failed = outcome {} else { self.defaults.set(Date(), forKey: "lastUpdateCheck") }
+                self.renderUpdateState()
+                if automatic, self.activeAboutSheet == nil, case .available(let release) = outcome {
+                    self.showToast("发现新版本 \(release.version)，点右上角 ⓘ 更新")
+                }
+            }
+        }
+    }
+
+    @objc private func updateButtonClicked() {
+        switch updateState {
+        case .available(let release), .failed(_, let release?):
+            startUpdate(to: release)
+        case .downloading(let release, _):
+            cancelUpdateDownload?()
+            cancelUpdateDownload = nil
+            updateState = .available(release)
+            renderUpdateState()
+        case .checking, .installing:
+            return
+        default:
+            checkForUpdates(automatic: false)
+        }
+    }
+
+    private func startUpdate(to release: AppRelease) {
+        guard !busy else {
+            updateState = .failed("请等当前操作完成后再更新。", release)
+            renderUpdateState()
+            return
+        }
+        guard let package = release.package else {
+            NSWorkspace.shared.open(release.pageURL)
+            return
+        }
+        if let reason = AppUpdater.blockedReason() {
+            updateState = .failed(reason, release)
+            renderUpdateState()
+            return
+        }
+        updateGeneration += 1
+        let generation = updateGeneration
+        updateState = .downloading(release, 0)
+        renderUpdateState()
+        cancelUpdateDownload = AppUpdater.download(package, session: searchSession, progress: { [weak self] fraction in
+            DispatchQueue.main.async {
+                guard let self, generation == self.updateGeneration, case .downloading = self.updateState else { return }
+                self.updateState = .downloading(release, fraction)
+                self.renderUpdateState()
+            }
+        }, completion: { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, generation == self.updateGeneration, case .downloading = self.updateState else {
+                    if case .success(let file) = result, !AppUpdater.isSimulated { try? FileManager.default.removeItem(at: file) }
+                    return
+                }
+                self.cancelUpdateDownload = nil
+                switch result {
+                case .failure(let error):
+                    self.updateState = .failed("下载失败：\(error.localizedDescription)", release)
+                    self.renderUpdateState()
+                case .success(let file):
+                    self.installUpdate(release, package: package, zip: file)
+                }
+            }
+        })
+    }
+
+    private func installUpdate(_ release: AppRelease, package: AppRelease.Package, zip: URL) {
+        // Busy also blocks quitting and applying a location while the bundle is being replaced.
+        setBusy(true)
+        updateState = .installing
+        renderUpdateState()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try AppUpdater.install(zip: zip, package: package, version: release.version) }
+            if !AppUpdater.isSimulated { try? FileManager.default.removeItem(at: zip) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.setBusy(false)
+                switch result {
+                case .failure(let error):
+                    self.updateState = .failed(error.localizedDescription, release)
+                    self.renderUpdateState()
+                case .success where AppUpdater.isSimulated:
+                    self.updateState = .message("预览演示完成，没有下载或替换任何文件")
+                    self.renderUpdateState()
+                case .success:
+                    do {
+                        try AppUpdater.reopenAfterQuit()
+                        // closeAboutSheet refuses to close while installing, and an open sheet would block quitting.
+                        self.updateState = .message("更新已安装，请退出后重新打开 App")
+                        self.closeAboutSheet()
+                        NSApp.terminate(nil)
+                    } catch {
+                        self.updateState = .message("更新已安装，请退出后重新打开 App")
+                        self.renderUpdateState()
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func openReleasesClicked() {
+        NSWorkspace.shared.open(ReleaseFeed.pageURL)
     }
 
     @objc private func closeAboutSheet() {
         guard let sheet = activeAboutSheet else { return }
+        if case .installing = updateState { return }
+        if case .downloading = updateState { updateButtonClicked() }
         window.endSheet(sheet)
         activeAboutSheet = nil
     }
@@ -2993,11 +3201,212 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.setStatus(StatusMessage(
-                    title: "检测到 macOS 已更新 · 建议刷新或恢复",
-                    detail: "系统版本已从 \(recordedOS) 更新为 \(currentOS)，而国家码缓存仍处于锁定状态；建议重新应用一次以兼容新系统格式，或先点「恢复定位」。",
+                    title: "检测到 macOS 已更新 · 建议先恢复",
+                    detail: "系统版本已从 \(recordedOS) 更新为 \(currentOS)，而国家码缓存仍处于锁定状态；建议先点「恢复定位」并重启 Mac，让新系统重新生成这个文件，再重新应用。",
                     tone: .neutral
                 ))
             }
+        }
+    }
+
+    // MARK: - Post-restart check
+
+    /// Country state is readable without permission and checked on every launch after the restart.
+    /// Reading the location needs the user's consent, so it is offered once per applied location.
+    private func checkAppliedLocationAfterRestart() {
+        guard !SystemActions.isPreview,
+              let operation = PostRestartCheck.appliedBeforeRestart(
+                lastOperation: defaults.dictionary(forKey: "lastOperation"), bootTime: SystemActions.bootTime()
+              ) else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil)
+            let problem = operation.countryFailure ?? PostRestartCheck.countryProblem(
+                expected: operation.countryCode,
+                present: snap.countrydPresent,
+                locked: snap.countrydLocked,
+                combined: snap.countrydCombined,
+                wifi: snap.countrydWiFi,
+                mapsUseChina: snap.geoServicesCountryCode == "CN" || snap.tileGroupStatus == .chinaAutoNavi
+            )
+            DispatchQueue.main.async {
+                guard let self, !self.busy else { return }
+                if let problem {
+                    self.setStatus(StatusMessage(title: "重启后核对：国家码需要处理", detail: problem + (self.defaults.dictionary(forKey: "lastOperation")?["countryForeignLock"] as? Bool == true ? "" : "可重新应用，或点「恢复定位」重试。"), tone: .error))
+                }
+                guard self.defaults.string(forKey: "postRestartCheckedOperation") != operation.stamp,
+                      self.window.attachedSheet == nil else { return }
+                self.offerLocationCheck(operation, countryProblem: problem)
+            }
+        }
+    }
+
+    private func offerLocationCheck(_ operation: PostRestartCheck.Operation, countryProblem: String?) {
+        let alert = NSAlert()
+        alert.messageText = "已重启，要核对定位是否生效吗？"
+        let countryLine: String
+        if let countryProblem { countryLine = "⚠ \(countryProblem)\n\n" }
+        else if let code = operation.countryCode { countryLine = "✓ 系统国家码文件仍为 \(code) 并已锁定。\n\n" }
+        else { countryLine = "" }
+        alert.informativeText = countryLine + "核对时会读取一次系统当前返回的位置，只在本机与「\(operation.point.name)」比较，不保存、不发送、不显示坐标。macOS 可能会请求定位权限。\n\n如果模拟没有生效，App 会短暂读到你的真实位置。"
+        alert.addButton(withTitle: "核对定位")
+        alert.addButton(withTitle: "不用了").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertFirstButtonReturn else {
+                self.defaults.set(operation.stamp, forKey: "postRestartCheckedOperation")
+                return
+            }
+            self.runLocationCheck(operation, afterRestart: true, countryProblem: countryProblem)
+        }
+    }
+
+    private func updateCheckButton() {
+        checkButton.isHidden = SystemActions.isPreview || activeOperation() == nil
+    }
+
+    private func activeOperation() -> PostRestartCheck.Operation? {
+        PostRestartCheck.activeOperation(lastOperation: defaults.dictionary(forKey: "lastOperation"), bootTime: SystemActions.bootTime())
+    }
+
+    @objc func checkLocationClicked() {
+        guard !busy, !SystemActions.isPreview, let operation = activeOperation() else { return }
+        guard !defaults.bool(forKey: "locationCheckExplained") else { return runLocationCheck(operation, afterRestart: false, countryProblem: nil) }
+        let alert = NSAlert()
+        alert.messageText = "核对定位是否生效？"
+        alert.informativeText = "会读取一次系统当前返回的位置，只在本机与「\(operation.point.name)」比较，不保存、不发送、不显示坐标。macOS 可能会请求定位权限。\n\n如果模拟没有生效，App 会短暂读到你的真实位置。"
+        alert.addButton(withTitle: "核对定位")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.defaults.set(true, forKey: "locationCheckExplained")
+            self.runLocationCheck(operation, afterRestart: false, countryProblem: nil)
+        }
+    }
+
+    private func runLocationCheck(_ operation: PostRestartCheck.Operation, afterRestart: Bool, countryProblem: String?) {
+        setBusy(true)
+        setStatus(StatusMessage(title: "正在核对系统定位…", detail: "如出现定位权限请求，请选择是否允许。", tone: .busy))
+        let probe = OneShotLocationProbe()
+        locationProbe = probe
+        probe.start(for: operation) { [weak self] location in
+            guard let self else { return }
+            self.locationProbe = nil
+            self.setBusy(false)
+            defer { self.updateCheckButton() }
+            let countryNote = countryProblem.map { " \($0)" } ?? ""
+            guard let coordinate = location?.coordinate else {
+                self.setStatus(StatusMessage(
+                    title: "未能核对定位",
+                    detail: "没有取得系统位置（未授权、定位服务关闭或超时）。请打开苹果「地图」查看蓝点。\(countryNote)",
+                    tone: countryProblem == nil ? .neutral : .error
+                ))
+                return
+            }
+            if afterRestart { self.defaults.set(operation.stamp, forKey: "postRestartCheckedOperation") }
+            if PostRestartCheck.isNear(operation.point, lat: coordinate.latitude, lon: coordinate.longitude) {
+                self.driftState = .matching
+                self.locationConfirmed()
+                self.setStatus(StatusMessage(
+                    title: countryProblem == nil ? "核对通过 · 定位已生效" : "定位已生效 · 国家码需要处理",
+                    detail: "系统返回的位置就在「\(operation.point.name)」附近。\(countryNote)",
+                    tone: countryProblem == nil ? .success : .error
+                ))
+            } else {
+                if !afterRestart { self.rememberPendingRestart(.location) }
+                self.setRestartRecommended(!afterRestart)
+                self.setStatus(StatusMessage(
+                    title: "定位没有生效",
+                    detail: "系统返回的位置与「\(operation.point.name)」不符，请不要当作已受保护。\(afterRestart ? "可重新应用一次。" : "请重启 Mac 后再核对。")\(countryNote)",
+                    tone: .error
+                ))
+            }
+        }
+    }
+
+    /// The system returns the applied place, so an earlier check that asked for a restart is settled.
+    private func locationConfirmed() {
+        var pending = pendingRestart()
+        guard pending.remove(.location) != nil else { return }
+        defaults.set(PendingRestart.stored(pending, date: Date()), forKey: "pendingRestart")
+        setRestartRecommended(false)
+    }
+
+    // MARK: - Drift alert
+
+    @objc func driftToggled() {
+        guard driftSwitch.state == .on else {
+            defaults.set(false, forKey: "driftAlert")
+            updateDriftMonitor()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "开启偏离提醒？"
+        alert.informativeText = "应用位置后，MacGPS 打开期间每 5 分钟读取一次系统位置，不在所选位置附近就提醒你。只在本机比较，不保存、不发送。macOS 可能会请求定位权限。\n\n如果模拟失效，App 会读到你的真实位置。恢复定位后会自动停止读取；关闭 MacGPS 后不会提醒。"
+        alert.addButton(withTitle: "开启")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertFirstButtonReturn else {
+                self.driftSwitch.state = .off
+                return
+            }
+            self.defaults.set(true, forKey: "driftAlert")
+            self.driftState = .matching
+            self.updateDriftMonitor()
+            if let reason = self.driftPause { self.showToast(reason) }
+        }
+    }
+
+    /// Set only when the alert is switched on but cannot work.
+    private var driftPause: String? {
+        guard !SystemActions.isPreview, defaults.bool(forKey: "driftAlert") else { return nil }
+        return PostRestartCheck.pausedReason(lastOperation: defaults.dictionary(forKey: "lastOperation"), bootTime: SystemActions.bootTime())
+    }
+
+    private func addingDriftNote(_ status: StatusMessage) -> StatusMessage {
+        guard let driftPause else { return status }
+        return StatusMessage(title: status.title, detail: status.detail.isEmpty ? driftPause : "\(status.detail)\n\(driftPause)", tone: status.tone)
+    }
+
+    /// Runs only while an applied location should be in effect, so a restored real location is never read.
+    private func updateDriftMonitor() {
+        let active = !SystemActions.isPreview && defaults.bool(forKey: "driftAlert") && activeOperation() != nil
+        if !active {
+            driftTimer?.invalidate()
+            driftTimer = nil
+            driftProbe?.cancel()
+            driftProbe = nil
+            driftState = .matching
+            if let activity = driftActivity { ProcessInfo.processInfo.endActivity(activity) }
+            driftActivity = nil
+            return
+        }
+        guard driftTimer == nil else { return checkDrift() }
+        // Without this, macOS may put off the checks for a long time while the window is covered.
+        driftActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "偏离提醒")
+        let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in self?.checkDrift() }
+        timer.tolerance = 30
+        RunLoop.main.add(timer, forMode: .common)
+        driftTimer = timer
+        checkDrift()
+    }
+
+    private func checkDrift() {
+        guard !busy, driftProbe == nil, locationProbe == nil, let operation = activeOperation() else { return }
+        let probe = OneShotLocationProbe()
+        driftProbe = probe
+        probe.start(for: operation) { [weak self] location in
+            guard let self, self.driftProbe === probe else { return }
+            self.driftProbe = nil
+            // The location may have been changed or restored while this was waiting.
+            guard !self.busy, self.driftTimer != nil, self.activeOperation()?.stamp == operation.stamp else { return }
+            let near = location.map { PostRestartCheck.isNear(operation.point, lat: $0.coordinate.latitude, lon: $0.coordinate.longitude) }
+            let previous = self.driftState
+            self.driftState = DriftState.next(after: previous, isNear: near)
+            if near == true { self.locationConfirmed() }
+            guard let notice = DriftState.notice(from: previous, to: self.driftState, place: operation.point.name) else { return }
+            self.showResult(notice)
+            if notice.tone == .error { NSApp.requestUserAttention(.criticalRequest) }
         }
     }
 
@@ -3031,9 +3440,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         )
         if let firstItem = countryPopup.item(at: 0) {
             if let autoISO {
-                firstItem.title = autoISO == "CN" ? "自动 (中国大陆 · 仅GPS)" : "自动 (\(autoISO))"
+                let isGuess = CoordinateCountryResolver.isUnconfirmedGuess(
+                    preference: CountryCodePreset.autoCode, geocodedISO: resolvedGeocodedISO, lat: selected.lat, lon: selected.lon
+                )
+                firstItem.title = autoISO == "CN" ? "自动：中国大陆" : "自动：\(Locale(identifier: "zh-Hans").localizedString(forRegionCode: autoISO) ?? autoISO)\(isGuess ? "（待确认）" : "")"
             } else {
-                firstItem.title = "自动 (待识别)"
+                firstItem.title = "自动识别"
             }
         }
         if let idx = CountryCodePreset.presets.firstIndex(where: { $0.code == countryCodePreference }) {
@@ -3043,14 +3455,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
         switch effectiveSyncDecision {
         case .sync(let target):
-            countryRowDetailLabel.stringValue = "应用前自动预检代理与国际地图；锁定 \(target) 并清理旧缓存。"
-            countryRowDetailLabel.textColor = .tertiaryLabelColor
+            countryRowDetailLabel.stringValue = "同时锁定系统国家码为 \(target)，清理地图缓存。"
+            countryRowDetailLabel.textColor = .panelTertiary
         case .skipMainlandChina:
-            countryRowDetailLabel.stringValue = "所选位置为中国大陆，本次仅修改 GPS（不锁定国家码）。"
-            countryRowDetailLabel.textColor = .secondaryLabelColor
+            countryRowDetailLabel.stringValue = "所选位置在中国大陆，只修改 GPS，不锁定国家码。"
+            countryRowDetailLabel.textColor = .panelSecondary
         case .unknown:
-            countryRowDetailLabel.stringValue = "点击应用时将自动逆地理识别国家，或可在上方手动指定。"
-            countryRowDetailLabel.textColor = .secondaryLabelColor
+            countryRowDetailLabel.stringValue = "应用时会自动识别所在国家，也可以手动指定。"
+            countryRowDetailLabel.textColor = .panelSecondary
         }
     }
 
@@ -3062,13 +3474,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             let snap = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil, proxyMode: proxyMode)
             let issues = RegionDiagnosticsReader.localIssueCount(for: snap)
             DispatchQueue.main.async {
-                guard let self, let diagnosticsButton = self.diagnosticsButton else { return }
+                guard let self else { return }
                 if issues > 0 && (snap.countrydLocked || hasAppliedBefore || proxyMode == .systemProxyOnly) {
-                    diagnosticsButton.title = "环境诊断与修复 · 发现 \(issues) 项待优化"
-                    diagnosticsButton.contentTintColor = .systemOrange
+                    self.diagnosticsValueLabel.stringValue = "\(issues) 项待处理"
+                    self.diagnosticsValueLabel.textColor = .panelWarn
                 } else {
-                    diagnosticsButton.title = "环境诊断与修复（高德标 / News / 代理）"
-                    diagnosticsButton.contentTintColor = .controlAccentColor
+                    self.diagnosticsValueLabel.stringValue = ""
                 }
             }
         }
@@ -3086,6 +3497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             self.countryGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
                 DispatchQueue.main.async {
                     guard let self, gen == self.geocodeGeneration else { return }
+                    self.resolvedTimeZoneID = placemarks?.first?.timeZone?.identifier ?? self.resolvedTimeZoneID
                     if let iso = placemarks?.first?.isoCountryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
                        iso.count == 2 {
                         self.resolvedGeocodedISO = iso
@@ -3103,17 +3515,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         syncCountryCodeBeta = (syncCountrySwitch.state == .on)
         defaults.set(syncCountryCodeBeta, forKey: "syncCountryCodeBetaV2")
         defaults.set(syncCountryCodeBeta, forKey: "syncCountryCodeBeta")
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            ctx.allowsImplicitAnimation = true
-            refreshCountrySyncUI()
-            inspectorCard.layoutSubtreeIfNeeded()
-        }
+        refreshCountrySyncUI()
         if syncCountryCodeBeta {
             if let cc = effectiveTargetCountryCode {
-                showToast("已开启海外地区同步（Beta）· 将同步 \(cc)")
+                showToast("已开启海外地区同步 · 将同步 \(cc)")
             } else {
-                showToast("已开启海外地区同步（Beta）· 选海外位置时自动生效")
+                showToast("已开启海外地区同步 · 选海外位置时自动生效")
             }
         } else {
             showToast("已关闭海外地区同步（下次应用时将还原国家码缓存）")
@@ -3132,8 +3539,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     /// and gently restarts user-level com.apple.geod so SQLite WAL state stays clean.
     private func clearGeoServicesCacheAsync(
         terminateMaps: Bool = false,
-        completion: @escaping (_ removed: Int, _ failed: Int, _ closedMaps: Bool) -> Void
+        completion: @escaping (GeoCacheCleanup) -> Void
     ) {
+        guard !SystemActions.isPreview else {
+            DispatchQueue.main.async { completion(GeoCacheCleanup()) }
+            return
+        }
         let runningMaps = terminateMaps ? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Maps") : []
         var closedMaps = false
         for app in runningMaps {
@@ -3173,17 +3584,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     failed += 1
                 }
             }
-            // Gently restart user-level geod so in-memory country/manifest cache reloads without touching SQLite WAL mid-write.
-            let kick = Process()
-            kick.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            kick.arguments = ["kickstart", "-k", "gui/\(getuid())/com.apple.geod"]
-            kick.standardOutput = Pipe()
-            kick.standardError = Pipe()
-            try? kick.run()
-            kick.waitUntilExit()
+            // Gently restart geod so in-memory country/manifest cache reloads without touching SQLite WAL mid-write.
+            // It lives in the user domain, not gui. When it is not running there is nothing to refresh.
+            func launchctl(_ arguments: [String]) -> Bool {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                task.arguments = arguments
+                task.standardOutput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                guard (try? task.run()) != nil else { return false }
+                task.waitUntilExit()
+                return task.terminationStatus == 0
+            }
+            let service = "user/\(getuid())/com.apple.geod"
+            let refreshed = launchctl(["kickstart", "-k", service]) || !launchctl(["print", service])
+            let result = GeoCacheCleanup(removed: removed, failed: failed, closedMaps: didRequestClose, serviceRefreshed: refreshed)
 
             DispatchQueue.main.async {
-                completion(removed, failed, didRequestClose)
+                completion(result)
             }
         }
     }
@@ -3335,7 +3753,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     @objc func openDiagnosticsClicked() {
         guard !busy else { return }
-        if activeDiagnosticsSheet != nil { return }
+        // A second sheet would wait behind the first and could block quitting after an update.
+        if activeDiagnosticsSheet != nil || activeAboutSheet != nil { return }
 
         let sheetWidth: CGFloat = 536
         let sheet = ClosableSheetWindow(
@@ -3351,7 +3770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let root = NSVisualEffectView()
         root.translatesAutoresizingMaskIntoConstraints = false
-        root.material = .popover
+        root.material = .windowBackground
         root.blendingMode = .behindWindow
         root.state = .active
 
@@ -3367,24 +3786,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         titleRow.alignment = .centerY
         titleRow.spacing = 8
         let titleIcon = makeSymbolView("checkmark.shield.fill", size: 17, weight: .semibold, tint: .controlAccentColor)
-        let titleLabel = makeLabel("环境诊断与修复（Beta）", size: 16, weight: .bold, color: .labelColor)
+        let titleLabel = makeLabel("环境诊断", size: 16, weight: .bold, color: .labelColor)
         titleRow.addArrangedSubview(titleIcon)
         titleRow.addArrangedSubview(titleLabel)
 
         let subtitleLabel = makeWrappingLabel(
-            "一站式排查苹果地图高德标 / 黑格、Apple News 地区限制与 Siri AI 网络问题（全部本地检测，不上传个人位置）。",
+            "检查苹果地图、Apple News 和 Siri 的地区与网络问题。不会上传你的位置。",
             size: 11,
-            color: .secondaryLabelColor
+            color: .panelSecondary
         )
 
         func makeDiagRow(title: String) -> (NSView, NSTextField, NSTextField) {
             let row = NSView()
             row.translatesAutoresizingMaskIntoConstraints = false
-            let nameLbl = makeLabel(title, size: 12, weight: .semibold, color: .labelColor)
-            let badgeLbl = makeLabel("检测中…", size: 11, weight: .semibold, color: .secondaryLabelColor)
+            let nameLbl = makeLabel(title, size: 13, weight: .medium, color: .labelColor)
+            let badgeLbl = makeLabel("检测中…", size: 12, weight: .medium, color: .panelSecondary)
             badgeLbl.alignment = .right
             badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
-            let valLbl = makeWrappingLabel("—", size: 11, color: .secondaryLabelColor)
+            let valLbl = makeWrappingLabel("—", size: 12, color: .panelSecondary)
             valLbl.isSelectable = false
 
             row.addSubview(nameLbl)
@@ -3412,11 +3831,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         cardStack.alignment = .leading
         cardStack.spacing = 0
 
-        let (localeRow, localeVal, localeBadge) = makeDiagRow(title: "1. 系统语言与地区（AppleLocale）")
-        let (pepRow, pepVal, pepBadge) = makeDiagRow(title: "2. Apple 出口 IP（pep/gcc）")
-        let (geoRow, geoVal, geoBadge) = makeDiagRow(title: "3. 国际地图与瓦片缓存（GeoServices）")
-        let (proxyRow, proxyVal, proxyBadge) = makeDiagRow(title: "4. 代理模式、Siri 与 PCC 中继（TUN / Fake-IP）")
-        let (countrydRow, countrydVal, countrydBadge) = makeDiagRow(title: "5. 底层国家码缓存（countryd）")
+        let (localeRow, localeVal, localeBadge) = makeDiagRow(title: "系统地区")
+        let (pepRow, pepVal, pepBadge) = makeDiagRow(title: "Apple 看到的网络出口")
+        let (geoRow, geoVal, geoBadge) = makeDiagRow(title: "苹果地图")
+        let (proxyRow, proxyVal, proxyBadge) = makeDiagRow(title: "代理与 Siri")
+        let (countrydRow, countrydVal, countrydBadge) = makeDiagRow(title: "系统国家码")
 
         diagLocaleValue = localeVal
         diagLocaleBadge = localeBadge
@@ -3445,8 +3864,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             cardStack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
         ])
 
-        let adviceWell = TranslucentWellView(cornerRadius: 12)
-        let adviceLabel = makeWrappingLabel("正在分析环境状态…", size: 11, color: .secondaryLabelColor)
+        let adviceWell = TranslucentWellView(cornerRadius: 14)
+        let adviceLabel = makeWrappingLabel("正在分析环境状态…", size: 12, color: .panelSecondary)
         adviceLabel.isSelectable = false
         diagAdviceLabel = adviceLabel
         let adviceScroll = NSScrollView()
@@ -3465,8 +3884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             adviceScroll.trailingAnchor.constraint(equalTo: adviceWell.trailingAnchor, constant: -12),
             adviceScroll.topAnchor.constraint(equalTo: adviceWell.topAnchor, constant: 8),
             adviceScroll.bottomAnchor.constraint(equalTo: adviceWell.bottomAnchor, constant: -8),
-            adviceScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            adviceScroll.heightAnchor.constraint(lessThanOrEqualToConstant: 128),
+            adviceScroll.heightAnchor.constraint(equalToConstant: 88),
             adviceDoc.widthAnchor.constraint(equalTo: adviceScroll.contentView.widthAnchor),
             adviceLabel.leadingAnchor.constraint(equalTo: adviceDoc.leadingAnchor),
             adviceLabel.trailingAnchor.constraint(equalTo: adviceDoc.trailingAnchor),
@@ -3475,9 +3893,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         ])
 
         let findMyTip = makeWrappingLabel(
-            "💡 验证定位请看本机「地图」蓝点；iPhone「查找 (Find My)」显示「在你身边 (With You)」是蓝牙近场感应，不代表定位失效。",
+            "验证定位请看本机「地图」蓝点；iPhone「查找 (Find My)」显示「在你身边 (With You)」是蓝牙近场感应，不代表定位失效。",
             size: 10.5,
-            color: .tertiaryLabelColor
+            color: .panelTertiary
         )
 
         let quickRow = NSStackView()
@@ -3693,36 +4111,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         diagLocaleValue?.stringValue = "当前：\(snap.localeIdentifier)（地区：\(regionDisplay)）" + (hasLocaleBackup ? " · 可一键还原" : "")
         if RegionDiagnosticsReader.newsSupportedRegions.contains(snap.systemRegionCode) {
             diagLocaleBadge?.stringValue = "✓ 支持 News"
-            diagLocaleBadge?.textColor = .systemGreen
-            diagLocaleActionButton?.title = hasLocaleBackup ? "还原原地区" : "系统地区设置"
+            diagLocaleBadge?.textColor = .panelGood
         } else if snap.systemRegionCode == "CN" {
             diagLocaleBadge?.stringValue = "⚠ 中国大陆"
-            diagLocaleBadge?.textColor = .systemOrange
-            diagLocaleActionButton?.title = "一键切美区(保中文)"
+            diagLocaleBadge?.textColor = .panelWarn
         } else {
             diagLocaleBadge?.stringValue = "• \(regionDisplay)"
-            diagLocaleBadge?.textColor = .secondaryLabelColor
-            diagLocaleActionButton?.title = hasLocaleBackup ? "还原原地区" : "一键切美区(保中文)"
+            diagLocaleBadge?.textColor = .panelSecondary
+        }
+        switch RegionDiagnosticsReader.regionAction(region: snap.systemRegionCode, hasBackup: hasLocaleBackup) {
+        case .restore: diagLocaleActionButton?.title = "还原原地区"
+        case .openSettings: diagLocaleActionButton?.title = "系统地区设置"
+        case .switchRegion: diagLocaleActionButton?.title = "一键切美区(保中文)"
         }
 
         // 2. Apple pep/gcc
         if probesLoading {
             diagPepValue?.stringValue = "正在请求 https://gspe1-ssl.ls.apple.com/pep/gcc …"
             diagPepBadge?.stringValue = "检测中…"
-            diagPepBadge?.textColor = .secondaryLabelColor
+            diagPepBadge?.textColor = .panelSecondary
         } else if let cc = snap.pepGcc {
             diagPepValue?.stringValue = "返回国家码：\(cc)"
             if cc == "CN" {
                 diagPepBadge?.stringValue = "⚠ CN 出口"
-                diagPepBadge?.textColor = .systemOrange
+                diagPepBadge?.textColor = .panelWarn
             } else {
                 diagPepBadge?.stringValue = "✓ \(cc) 出口"
-                diagPepBadge?.textColor = .systemGreen
+                diagPepBadge?.textColor = .panelGood
             }
         } else {
             diagPepValue?.stringValue = "检测失败：\(pepError ?? "无法连接")"
             diagPepBadge?.stringValue = "✕ 失败"
-            diagPepBadge?.textColor = .systemRed
+            diagPepBadge?.textColor = .panelBad
         }
 
         // 3. International Maps & GeoServices cache
@@ -3745,19 +4165,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         diagGeoValue?.stringValue = "\(mapsNetDesc) · \(tileDesc) · \(storeDesc)"
         if snap.mapsTileReachable == false {
             diagGeoBadge?.stringValue = "✕ 国际服不通"
-            diagGeoBadge?.textColor = .systemRed
+            diagGeoBadge?.textColor = .panelBad
         } else if snap.tileGroupStatus == .chinaAutoNavi || snap.geoServicesCountryCode == "CN" {
             diagGeoBadge?.stringValue = "⚠ 含 CN / 高德"
-            diagGeoBadge?.textColor = .systemOrange
+            diagGeoBadge?.textColor = .panelWarn
         } else if snap.tileGroupStatus == .international {
             diagGeoBadge?.stringValue = "✓ 国际服正常"
-            diagGeoBadge?.textColor = .systemGreen
+            diagGeoBadge?.textColor = .panelGood
         } else if snap.tileGroupStatus == .missing && snap.countrydLocked {
             diagGeoBadge?.stringValue = "⚠ 未拉到瓦片"
-            diagGeoBadge?.textColor = .systemOrange
+            diagGeoBadge?.textColor = .panelWarn
         } else {
             diagGeoBadge?.stringValue = probesLoading ? "检测中…" : "待地图重建"
-            diagGeoBadge?.textColor = .secondaryLabelColor
+            diagGeoBadge?.textColor = .panelSecondary
         }
 
         // 4. Proxy mode, Siri AI, PCC Relay & ChatGPT Extension
@@ -3777,48 +4197,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)\(pccDesc)\(gptDesc)\(fakeIPDesc)"
         if snap.amfiBypassDetected {
             diagProxyBadge?.stringValue = "⚠ AMFI 异常"
-            diagProxyBadge?.textColor = .systemRed
+            diagProxyBadge?.textColor = .panelBad
         } else if snap.proxyMode == .systemProxyOnly {
             diagProxyBadge?.stringValue = "⚠ 未开 TUN"
-            diagProxyBadge?.textColor = .systemOrange
+            diagProxyBadge?.textColor = .panelWarn
         } else if snap.siriReachable == false || snap.pccRelayReachable == false {
             diagProxyBadge?.stringValue = "⚠ Siri/PCC 不通"
-            diagProxyBadge?.textColor = .systemOrange
+            diagProxyBadge?.textColor = .panelWarn
         } else if snap.chatgptReachable == false {
             diagProxyBadge?.stringValue = "⚠ ChatGPT 不通"
-            diagProxyBadge?.textColor = .systemOrange
+            diagProxyBadge?.textColor = .panelWarn
         } else if probesLoading {
             diagProxyBadge?.stringValue = "检测中…"
-            diagProxyBadge?.textColor = .secondaryLabelColor
+            diagProxyBadge?.textColor = .panelSecondary
         } else if snap.fakeIPDetected {
             diagProxyBadge?.stringValue = "⚠ 含 Fake-IP"
-            diagProxyBadge?.textColor = .systemOrange
+            diagProxyBadge?.textColor = .panelWarn
         } else {
             let tunOK = (snap.proxyMode == .tunActive || snap.proxyMode == .tunAndSystemProxy)
             diagProxyBadge?.stringValue = tunOK ? "✓ TUN 正常" : "✓ 连通正常"
-            diagProxyBadge?.textColor = .systemGreen
+            diagProxyBadge?.textColor = .panelGood
         }
 
         // 5. countryd
         if !snap.countrydPresent {
             diagCountrydValue?.stringValue = "本机暂未找到 countryCodeCache.plist · macOS \(snap.osVersionString)"
             diagCountrydBadge?.stringValue = "未生成"
-            diagCountrydBadge?.textColor = .secondaryLabelColor
+            diagCountrydBadge?.textColor = .panelSecondary
         } else {
-            let comb = snap.countrydCombined.isEmpty ? "无" : snap.countrydCombined.joined(separator: ",")
-            let wifi = snap.countrydWiFi.isEmpty ? "无" : snap.countrydWiFi.joined(separator: ",")
-            let geoip = snap.countrydGeoIP.isEmpty ? "无" : snap.countrydGeoIP.joined(separator: ",")
-            let lockDesc = snap.countrydLocked ? "已锁定 (uchg)" : "未锁定"
-            diagCountrydValue?.stringValue = "综合：\(comb) · Wi-Fi：\(wifi) · GeoIP：\(geoip) · \(lockDesc)"
-            if snap.countrydCombined.contains("CN") {
+            let comb = snap.countrydCombined.joined(separator: ",")
+            diagCountrydValue?.stringValue = RegionDiagnosticsReader.countrydSummary(snap)
+            if RegionDiagnosticsReader.countrydReportsChina(snap) {
                 diagCountrydBadge?.stringValue = "⚠ 含 CN"
-                diagCountrydBadge?.textColor = .systemOrange
+                diagCountrydBadge?.textColor = .panelWarn
+            } else if snap.countrydLocked, defaults.dictionary(forKey: "lastOperation")?["countryRestoreFailed"] as? Bool == true {
+                diagCountrydBadge?.stringValue = "⚠ \(comb) 待还原"
+                diagCountrydBadge?.textColor = .panelWarn
             } else if !snap.countrydCombined.isEmpty {
                 diagCountrydBadge?.stringValue = snap.countrydLocked ? "✓ 已锁定 \(comb)" : "✓ \(comb)"
-                diagCountrydBadge?.textColor = .systemGreen
+                diagCountrydBadge?.textColor = .panelGood
             } else {
                 diagCountrydBadge?.stringValue = "未知"
-                diagCountrydBadge?.textColor = .secondaryLabelColor
+                diagCountrydBadge?.textColor = .panelSecondary
             }
         }
 
@@ -3835,33 +4255,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
     }
 
+    /// Restores the region this app changed earlier; the note is empty when there was nothing to restore.
+    private func restoreSystemRegion() -> (region: String?, note: String) {
+        if let region = SystemLocaleSwitcher.restoreIfBackedUp(defaults: defaults) {
+            rememberPendingRestart(.region)
+            return (region, "，系统地区已还原为 \(region)")
+        }
+        return (nil, SystemLocaleSwitcher.hasBackup(defaults: defaults) ? "，但系统地区没有还原成功（备份已保留，可在环境诊断中重试）" : "")
+    }
+
     @objc private func quickLocaleActionClicked() {
         let current = SystemLocaleSwitcher.currentAppleLocale()
         let region = RegionDiagnosticsReader.extractRegionCode(from: current)
-        if RegionDiagnosticsReader.newsSupportedRegions.contains(region) {
-            if let restored = SystemLocaleSwitcher.restoreIfBackedUp(defaults: defaults) {
-                refreshDiagnostics()
-                showToast("已还原系统地区为 \(restored)（重启后完全生效）")
-            } else if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+        switch RegionDiagnosticsReader.regionAction(region: region, hasBackup: SystemLocaleSwitcher.hasBackup(defaults: defaults)) {
+        case .restore:
+            guard let restored = SystemLocaleSwitcher.restoreIfBackedUp(defaults: defaults) else {
+                showToast("系统地区没有还原成功，备份已保留，请重试")
+                return
+            }
+            refreshDiagnostics()
+            rememberPendingRestart(.region)
+            setRestartRecommended(true)
+            showToast("已还原系统地区为 \(restored)（重启后完全生效）")
+            return
+        case .openSettings:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
                 NSWorkspace.shared.open(url)
             }
             return
+        case .switchRegion:
+            break
+        }
+        guard !SystemActions.isPreview else {
+            showToast("预览版不会更改系统地区")
+            return
         }
         let targetRegion = (effectiveTargetCountryCode.flatMap { RegionDiagnosticsReader.newsSupportedRegions.contains($0) ? $0 : nil }) ?? "US"
-        let res = SystemLocaleSwitcher.switchRegion(to: targetRegion, defaults: defaults)
+        guard let res = SystemLocaleSwitcher.switchRegion(to: targetRegion, defaults: defaults) else {
+            showToast("系统地区没有切换成功，请重试")
+            return
+        }
         refreshDiagnostics()
+        rememberPendingRestart(.region)
         setRestartRecommended(true)
         showToast("已将系统地区切换为 \(res.updated)（保留中文界面，重启生效）")
     }
 
     @objc private func clearGeoCacheClicked() {
         showToast("正在清理地图缓存并刷新地理服务…")
-        clearGeoServicesCacheAsync(terminateMaps: true) { [weak self] removed, _, closedMaps in
+        guard !SystemActions.isPreview else {
+            showToast("预览版不会清理系统地图缓存")
+            return
+        }
+        clearGeoServicesCacheAsync(terminateMaps: true) { [weak self] cleanup in
             guard let self else { return }
             self.refreshDiagnostics()
-            let closedNote = closedMaps ? "并已关闭苹果地图，" : ""
-            if removed > 0 {
-                self.showToast("已清理 \(removed) 项地图缓存，\(closedNote)重开地图即可刷新")
+            let closedNote = cleanup.closedMaps ? "并已关闭苹果地图，" : ""
+            if cleanup.failed > 0 || !cleanup.serviceRefreshed {
+                self.showToast("地图缓存未完全重置\(cleanup.note)")
+            } else if cleanup.removed > 0 {
+                self.showToast("已清理 \(cleanup.removed) 项地图缓存，\(closedNote)重开地图即可刷新")
             } else {
                 self.showToast("地图缓存已清空，\(closedNote)重开地图即可刷新")
             }
@@ -3869,6 +4322,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     @objc private func refreshPCCDaemonsClicked() {
+        guard !SystemActions.isPreview else {
+            showToast("预览版不会刷新系统服务")
+            return
+        }
         showToast("正在刷新本机 Siri / PCC 中继服务…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let uid = getuid()
@@ -4032,10 +4489,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         activeDiagnosticsSheet = nil
     }
 
+    // MARK: - Follow Exit IP
+
+    @objc func followIPClicked() {
+        guard !busy, window.attachedSheet == nil else { return }
+        let mode = SystemNetworkInspector.detectProxyMode()
+        if IPFollowPolicy.isProtected(mode) {
+            lookUpExitIP(startingMode: mode)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "没有检测到 VPN 或代理"
+        alert.informativeText = "此时出口 IP 很可能对应你的真实城市。继续会把真实 IP 发送给 ipapi.co、ipwho.is 和 ipinfo.io，并可能把选点设到你的真实位置附近。\n\n建议先连接 VPN 再试。如果 VPN 运行在路由器上，本机无法检测到，可以继续。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "仍然查询")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn else { return }
+            self?.lookUpExitIP(startingMode: mode)
+        }
+    }
+
+    private func lookUpExitIP(startingMode: ProxyModeKind) {
+        cancelSearch()
+        hideResults()
+        setBusy(true)
+        setStatus(StatusMessage(title: "正在查询出口 IP 的位置…", detail: "正在向 \(IPLocationSource.names) 查询，并用苹果的出口检测核对国家。", tone: .busy))
+
+        let group = DispatchGroup()
+        // Kept in source order, so that a tie never depends on which answer arrives first.
+        var results = [Result<IPLocationResult, IPLocationError>](repeating: .failure(.unavailable), count: IPLocationSource.allCases.count)
+        var appleCountry: String?
+        func fetch(_ url: URL, _ handle: @escaping (Int?, Data?) -> Void) -> URLSessionDataTask {
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            request.setValue(appAgent, forHTTPHeaderField: "User-Agent")
+            group.enter()
+            return searchSession.dataTask(with: request) { data, response, _ in
+                DispatchQueue.main.async {
+                    handle((response as? HTTPURLResponse)?.statusCode, data)
+                    group.leave()
+                }
+            }
+        }
+        activeIPTasks = IPLocationSource.allCases.enumerated().map { index, source in
+            fetch(source.endpoint) { status, data in
+                results[index] = IPLocationParser.parse(source, status: status, data: data)
+            }
+        } + [
+            fetch(URL(string: "https://gspe1-ssl.ls.apple.com/pep/gcc")!) { status, data in
+                guard status == 200, let data, data.count <= 64 else { return }
+                let code = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if code.count == 2, code.unicodeScalars.allSatisfy({ (65...90).contains($0.value) }) { appleCountry = code }
+            },
+        ]
+        activeIPTasks.forEach { $0.resume() }
+        // A slow server that keeps trickling bytes can outlive the idle timeout; cap the total wait.
+        let tasks = activeIPTasks
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { tasks.forEach { $0.cancel() } }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            self.activeIPTasks = []
+            self.setBusy(false)
+            self.finishExitIPLookup(IPLocationConsensus.choose(results, appleCountry: appleCountry), appleCountry: appleCountry, startingMode: startingMode)
+        }
+    }
+
+    private func finishExitIPLookup(_ result: Result<IPLocationConsensus.Choice, IPLocationError>, appleCountry: String?, startingMode: ProxyModeKind) {
+        let mode = SystemNetworkInspector.detectProxyMode()
+        switch result {
+        case .failure(let error):
+            setStatus(StatusMessage(title: "没有获取到出口 IP 的位置", detail: error.message + "选点没有改变。", tone: .error))
+        case .success(let choice):
+            let location = choice.location
+            switch IPFollowPolicy.assess(before: startingMode, after: mode, countryCode: location.countryCode, appleCountryCode: appleCountry) {
+            case .connectionDropped:
+                setStatus(StatusMessage(title: "VPN 在查询时断开", detail: "结果可能是你的真实位置，已丢弃，选点没有改变。请重新连接 VPN 后再试。", tone: .error))
+            case .ready(let note) where choice.others.isEmpty:
+                selectExitIPLocation(choice, mode: mode, note: note)
+            case .ready(let note):
+                confirmExitIPLocation(choice, appleCountry: appleCountry, mode: mode, note: note)
+            case .countryConflict:
+                confirmExitIPLocation(choice, appleCountry: appleCountry, mode: mode, note: "与苹果检测到的国家不一致")
+            }
+        }
+    }
+
+    /// Different answers can mean that part of the traffic does not use the VPN, and then one of them is the real place.
+    private func confirmExitIPLocation(_ choice: IPLocationConsensus.Choice, appleCountry: String?, mode: ProxyModeKind, note: String?) {
+        let location = choice.location
+        let sources = ["采用的结果：\(location.countryCode)（\(location.place)）"]
+            + choice.others.map { "其他来源：\($0)" }
+            + ["苹果出口检测：\(appleCountry ?? "没有返回结果")"]
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "各来源显示的位置不同"
+        alert.informativeText = sources.joined(separator: "\n") + "\n\n可能是 VPN 对不同网站使用了不同线路，也可能是 IP 数据库有误。如果其中有你的真实位置，说明部分流量没有经过 VPN，请先核对 VPN 设置。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "仍使用 \(PlaceTitle(location.place).main)")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if response == .alertSecondButtonReturn {
+                self.selectExitIPLocation(choice, mode: mode, note: note)
+            } else {
+                self.setStatus(StatusMessage(title: "已取消", detail: "选点没有改变。", tone: .neutral))
+            }
+        }
+    }
+
+    /// Only fills in the selection. Writing the system location still needs the user's own click and authorization.
+    private func selectExitIPLocation(_ choice: IPLocationConsensus.Choice, mode: ProxyModeKind, note: String?) {
+        let location = choice.location
+        let warning = [choice.warning, note].compactMap { $0 }.joined(separator: "；")
+        countryCodePreference = CountryCodePreset.autoCode
+        defaults.set(countryCodePreference, forKey: "countryCodePreference")
+        applySelectionToUI(location.point, moveMap: true, fly: true, persist: true)
+        // Prefer the country that came with the IP over a second, independent geocoder lookup.
+        geocodeWorkItem?.cancel()
+        countryGeocoder.cancelGeocode()
+        geocodeGeneration += 1
+        resolvedGeocodedISO = location.countryCode
+        resolvedTimeZoneID = location.timeZoneID
+        refreshCountrySyncUI()
+        setRestartRecommended(false)
+        setStatus(StatusMessage(title: "已按出口 IP 选点 · 尚未应用", detail: choice.summary + (warning.isEmpty ? "出口 IP 只能定位到城市，要更精确请在地图上点选。" : "请注意：\(warning)。"), tone: .neutral))
+        showToast(!warning.isEmpty ? warning : "已选择 \(location.place)，请核对后点击「应用位置」")
+        followedIPPoint = location.point
+        followedIPProxyMode = mode
+        startNetworkMonitorIfNeeded()
+    }
+
+    /// Reminds the user when the local network changes. It never queries the new IP or changes the selection.
+    private func startNetworkMonitorIfNeeded() {
+        guard networkMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            // Tunnel interfaces settle shortly after the path callback.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.networkPathChanged() }
+        }
+        monitor.start(queue: DispatchQueue(label: "local.movepin.desktop.path"))
+        networkMonitor = monitor
+    }
+
+    private func networkPathChanged() {
+        // Not lost: setBusy(false) calls this again.
+        guard !busy, let point = followedIPPoint, let previous = followedIPProxyMode else { return }
+        guard sameCoordinates(point, selected) else {
+            followedIPPoint = nil
+            return
+        }
+        let mode = SystemNetworkInspector.detectProxyMode()
+        guard mode != previous else { return }
+        followedIPProxyMode = mode
+        let isProtected = IPFollowPolicy.isProtected(mode)
+        let message = isProtected
+            ? "VPN 或代理状态已变化，选点可能与新的出口 IP 不一致。"
+            : "VPN 似乎已断开，选点没有改变，请先重新连接。"
+        // Stays visible in the panel; a toast alone is easy to miss.
+        if let result = resultStatus {
+            showResult(StatusMessage(title: result.title, detail: "\(message)\n\(result.detail)", tone: isProtected ? result.tone : .error))
+            // The next change replaces this notice instead of adding to it.
+            resultStatus = result
+        } else {
+            setStatus(StatusMessage(title: isProtected ? "网络出口可能已变化" : "VPN 似乎已断开", detail: message, tone: isProtected ? .neutral : .error))
+        }
+        showToast(message)
+    }
+
     // MARK: - Search & Map Share Link Resolution
 
     private func submitSearch() {
         guard !busy else { return }
+        stopSuggestions()
         switch LocationUILogic.classifySearchQuery(searchField.stringValue) {
         case .empty:
             return
@@ -4072,7 +4697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             showResultsMessage("正在解析高德分享链接…")
             resolveAmapShortLink(url, fallbackName: fallbackName)
         case .unsupportedLink:
-            showResultsMessage("暂不支持解析该链接。请粘贴高德地图、Apple 地图或 Google 地图分享链接，或直接搜索地名。")
+            showResultsMessage("这个链接里读不到坐标。如果是 Google 或苹果地图的短链接，请先在浏览器中打开，再复制地址栏里的完整链接；也可以直接搜索地名或输入坐标。")
         }
     }
 
@@ -4084,7 +4709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let task = linkSession.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
-                guard let self, id == self.searchID else { return }
+                guard let self, id == self.searchID, !self.busy else { return }
                 self.activeLinkTask = nil
                 guard error == nil, let finalURL = response?.url else {
                     self.showResultsMessage("暂时无法打开高德短链接，请检查网络，或直接在这里搜索地名。")
@@ -4135,7 +4760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let cacheKey = "\(MapSearchEngine.nominatim.rawValue):\(query.lowercased())"
         searchCache = searchCache.filter { Date().timeIntervalSince($0.value.date) < 86400 }
         if let hit = searchCache[cacheKey] {
-            showSearchResults(hit.items)
+            showSearchResults(hit.items, source: .nominatim)
             return
         }
 
@@ -4170,7 +4795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     self.searchCache.removeValue(forKey: oldest.key)
                 }
                 self.searchCache[cacheKey] = (Date(), items)
-                self.showSearchResults(items)
+                self.showSearchResults(items, source: .nominatim)
             }
         }
         activeSearchTask = task
@@ -4182,57 +4807,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         activeSearchTask?.cancel()
         activeSearchTask = nil
         searchID += 1
-        let id = searchID
         let cacheKey = "\(MapSearchEngine.appleMaps.rawValue):\(query.lowercased())"
         searchCache = searchCache.filter { Date().timeIntervalSince($0.value.date) < 86400 }
         if let hit = searchCache[cacheKey] {
-            showSearchResults(hit.items)
+            showSearchResults(hit.items, appleQuery: query)
             return
         }
 
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
+        startAppleSearch(request, fallbackName: query) { [weak self] items in
+            guard let self else { return }
+            if self.searchCache.count >= 50, let oldest = self.searchCache.min(by: { $0.value.date < $1.value.date }) {
+                self.searchCache.removeValue(forKey: oldest.key)
+            }
+            self.searchCache[cacheKey] = (Date(), items)
+            self.showSearchResults(items, appleQuery: query)
+        }
+    }
+
+    private func startAppleSearch(_ request: MKLocalSearch.Request, fallbackName: String, completion: @escaping ([SearchResultItem]) -> Void) {
+        let id = searchID
         let search = MKLocalSearch(request: request)
         activeLocalSearch = search
         search.start { [weak self] response, error in
             DispatchQueue.main.async {
                 guard let self, id == self.searchID else { return }
                 self.activeLocalSearch = nil
+                // Apple reports "no such place" as an error.
+                if (error as? MKError)?.code == .placemarkNotFound {
+                    completion([])
+                    return
+                }
                 guard error == nil, let mapItems = response?.mapItems else {
                     self.showSearchResults([], error: "暂时无法搜索，请检查网络、直接点击地图选点或粘贴高德链接。")
                     return
                 }
-                let items: [SearchResultItem] = mapItems.prefix(6).compactMap { item in
-                    let coord: CLLocationCoordinate2D
-                    let detail: String
-                    if #available(macOS 26.0, *) {
-                        coord = item.location.coordinate
-                        detail = item.address?.shortAddress ?? item.address?.fullAddress ?? ""
-                    } else {
-                        coord = item.placemark.coordinate
-                        var parts: [String] = []
-                        for text in [
-                            item.placemark.country,
-                            item.placemark.administrativeArea,
-                            item.placemark.locality,
-                            item.placemark.subLocality,
-                            item.placemark.thoroughfare,
-                        ].compactMap({ $0 }) where !text.isEmpty && !parts.contains(text) {
-                            parts.append(text)
-                        }
-                        detail = parts.joined(separator: " · ")
-                    }
-                    guard LocationUILogic.isValidCoordinate(lat: coord.latitude, lon: coord.longitude) else { return nil }
-                    let name = String((item.name ?? query).prefix(160))
-                    return SearchResultItem(name: name, detail: detail, lat: coord.latitude, lon: coord.longitude)
-                }
-                if self.searchCache.count >= 50, let oldest = self.searchCache.min(by: { $0.value.date < $1.value.date }) {
-                    self.searchCache.removeValue(forKey: oldest.key)
-                }
-                self.searchCache[cacheKey] = (Date(), items)
-                self.showSearchResults(items)
+                completion(mapItems.prefix(6).compactMap { Self.searchResult(from: $0, fallbackName: fallbackName) })
             }
         }
+    }
+
+    private static func searchResult(from item: MKMapItem, fallbackName: String) -> SearchResultItem? {
+        let coord: CLLocationCoordinate2D
+        let detail: String
+        if #available(macOS 26.0, *) {
+            coord = item.location.coordinate
+            detail = item.address?.shortAddress ?? item.address?.fullAddress ?? ""
+        } else {
+            coord = item.placemark.coordinate
+            var parts: [String] = []
+            for text in [
+                item.placemark.country,
+                item.placemark.administrativeArea,
+                item.placemark.locality,
+                item.placemark.subLocality,
+                item.placemark.thoroughfare,
+            ].compactMap({ $0 }) where !text.isEmpty && !parts.contains(text) {
+                parts.append(text)
+            }
+            detail = parts.joined(separator: " · ")
+        }
+        guard LocationUILogic.isValidCoordinate(lat: coord.latitude, lon: coord.longitude) else { return nil }
+        return SearchResultItem(name: String((item.name ?? fallbackName).prefix(160)), detail: detail, lat: coord.latitude, lon: coord.longitude)
     }
 
     // MARK: - History Clear & Privileged Authorization
@@ -4249,6 +4886,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             self.searchCache.removeAll()
             self.tileURLCache.removeAllCachedResponses()
             self.savedPlaces.removeAll()
+            self.deletionUndos.forEach { self.window.undoManager?.removeAllActions(withTarget: $0) }
+            self.deletionUndos.removeAll()
+            self.toastPill.isHidden = true
             for key in ["selection", "recents", "savedPlaces", "lastOperation", "searchCache"] {
                 self.defaults.removeObject(forKey: key)
             }
@@ -4258,6 +4898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             self.updateSearchAccessoryVisibility()
             self.hideResults()
             self.setRestartRecommended(false)
+            self.updateDriftMonitor()
             self.applySelectionToUI(.defaultApplePark, moveMap: true, fly: false, persist: false, resetStatus: false)
             self.setStatus(StatusMessage(title: "本机记录已清除", detail: "此次没有更改系统定位。", tone: .neutral))
         }
@@ -4266,12 +4907,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     private func resolveCountryForApply(
         point: LocationPoint,
         timeout: TimeInterval = 2.5,
-        completion: @escaping (String?) -> Void
+        completion: @escaping (_ iso: String?, _ timeZoneID: String?) -> Void
     ) {
         let lock = NSLock()
         var finished = false
         let geocoder = CLGeocoder()
-        let finish: (String?) -> Void = { iso in
+        let finish: (String?, String?) -> Void = { iso, timeZoneID in
             lock.lock()
             if finished {
                 lock.unlock()
@@ -4280,7 +4921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             finished = true
             lock.unlock()
             DispatchQueue.main.async {
-                completion(iso)
+                completion(iso, timeZoneID)
             }
         }
 
@@ -4289,15 +4930,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             let iso = placemarks?.first?.isoCountryCode?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .uppercased()
-            finish((iso?.count == 2) ? iso : nil)
+            finish((iso?.count == 2) ? iso : nil, placemarks?.first?.timeZone?.identifier)
         }
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
             geocoder.cancelGeocode()
-            finish(nil)
+            finish(nil, nil)
         }
     }
 
     private func authorize(_ action: String, point: LocationPoint) {
+        lastPreflightWarnings = []
         if action == "restore" {
             presentActionConfirmation(
                 action: "restore",
@@ -4310,26 +4952,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
 
         if !syncCountryCodeBeta {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let locked = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil).countrydLocked
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    let reason = locked ? "已关闭海外地区同步：本次将解锁并还原先前锁定的国家码缓存" : nil
-                    self.presentActionConfirmation(
-                        action: "apply",
-                        point: point,
-                        countryAction: .restore,
-                        countryRestoreReason: reason,
-                        probes: nil
-                    )
-                }
-            }
+            presentActionConfirmation(
+                action: "apply",
+                point: point,
+                countryAction: .restore,
+                countryRestoreReason: RegionDiagnosticsReader.countryFile().locked
+                    ? "已关闭海外地区同步：本次将解锁并还原先前锁定的国家码缓存" : nil,
+                probes: nil
+            )
             return
         }
 
         if !defaults.bool(forKey: "acknowledgedCountrySyncBetaNotice") {
             let notice = NSAlert()
-            notice.messageText = "首次使用「海外地区同步（Beta）」说明"
+            notice.messageText = "首次使用「海外地区同步」说明"
             notice.informativeText = """
             开启后，除了修改系统 GPS 定位，还会备份并锁定系统国家码缓存（/private/var/db/com.apple.countryd/countryCodeCache.plist）并清理 GeoServices 旧缓存，以解决苹果地图出现高德标、Apple News 不可用的问题。
 
@@ -4362,33 +4998,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     private func authorizeApplyWithCountrySync(point: LocationPoint) {
-        if countryCodePreference == CountryCodePreset.autoCode && resolvedGeocodedISO == nil {
+        if resolvedGeocodedISO == nil {
             setBusy(true)
             setStatus(StatusMessage(title: "正在识别坐标所属国家…", detail: "正在通过逆地理编码确认目标国家码，最多等待 2.5 秒。", tone: .busy))
-            resolveCountryForApply(point: point, timeout: 2.5) { [weak self] iso in
+            resolveCountryForApply(point: point, timeout: 2.5) { [weak self] iso, timeZoneID in
                 guard let self else { return }
                 self.setBusy(false)
+                self.resolvedTimeZoneID = timeZoneID ?? self.resolvedTimeZoneID
                 if let iso {
                     self.resolvedGeocodedISO = iso
                     self.refreshCountrySyncUI()
                 }
-                let decision = CoordinateCountryResolver.evaluateSyncTarget(
-                    preference: self.countryCodePreference,
-                    geocodedISO: self.resolvedGeocodedISO,
-                    lat: point.lat,
-                    lon: point.lon
-                )
-                self.continueApply(point: point, decision: decision)
+                self.confirmCountryThenApply(point: point)
+            }
+            return
+        }
+        confirmCountryThenApply(point: point)
+    }
+
+    /// Asks before syncing a country that contradicts the point or that could only be guessed offline.
+    private func confirmCountryThenApply(point: LocationPoint) {
+        let resolver = CoordinateCountryResolver.self
+        let decide: () -> CoordinateCountryResolver.SyncTargetDecision = { [self] in
+            resolver.evaluateSyncTarget(
+                preference: countryCodePreference, geocodedISO: resolvedGeocodedISO, lat: point.lat, lon: point.lon
+            )
+        }
+        let decision = decide()
+        let cancelled = StatusMessage(title: "已取消", detail: "此次没有更改系统定位设置。", tone: .neutral)
+
+        if let actual = resolver.manualConflict(
+            preference: countryCodePreference, geocodedISO: resolvedGeocodedISO, lat: point.lat, lon: point.lon
+        ) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "目标国家与所选位置不一致"
+            alert.informativeText = "你手动选择了 \(countryCodePreference)，但所选位置看起来在 \(actual)。两者不同会让国家码与定位互相矛盾。"
+            alert.addButton(withTitle: "改为自动（\(actual)）")
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "仍使用 \(countryCodePreference)")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self else { return }
+                switch response {
+                case .alertFirstButtonReturn:
+                    self.countryCodePreference = CountryCodePreset.autoCode
+                    self.defaults.set(self.countryCodePreference, forKey: "countryCodePreference")
+                    self.refreshCountrySyncUI()
+                    self.confirmCountryThenApply(point: point)
+                case .alertThirdButtonReturn:
+                    self.continueApply(point: point, decision: decision)
+                default:
+                    self.setStatus(cancelled)
+                }
             }
             return
         }
 
-        let decision = CoordinateCountryResolver.evaluateSyncTarget(
-            preference: countryCodePreference,
-            geocodedISO: resolvedGeocodedISO,
-            lat: point.lat,
-            lon: point.lon
-        )
+        if case .sync(let guess) = decision, resolver.isUnconfirmedGuess(
+            preference: countryCodePreference, geocodedISO: resolvedGeocodedISO, lat: point.lat, lon: point.lon
+        ) {
+            let alert = NSAlert()
+            alert.messageText = "暂时无法确认该位置属于哪个国家"
+            alert.informativeText = "没有取得在线识别结果。按坐标粗略估计是 \(guess)，靠近国界时可能不准。"
+            alert.addButton(withTitle: "仅修改 GPS（保持原国家码）")
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "按 \(guess) 同步")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self else { return }
+                switch response {
+                case .alertFirstButtonReturn:
+                    self.presentActionConfirmation(
+                        action: "apply", point: point, countryAction: .keep, countryRestoreReason: nil, probes: nil
+                    )
+                case .alertThirdButtonReturn:
+                    self.continueApply(point: point, decision: decision)
+                default:
+                    self.setStatus(cancelled)
+                }
+            }
+            return
+        }
         continueApply(point: point, decision: decision)
     }
 
@@ -4397,29 +5086,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         case .sync(let targetCC):
             runPreflightAndConfirm(point: point, targetCC: targetCC)
         case .skipMainlandChina:
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let locked = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil).countrydLocked
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    let reason = locked
-                        ? "目标位于中国大陆：本次仅修改 GPS，并自动解锁还原先前锁定的海外国家码缓存"
-                        : "目标位于中国大陆：本次仅修改 GPS 定位，不锁定国家码"
-                    self.presentActionConfirmation(
-                        action: "apply",
-                        point: point,
-                        countryAction: .restore,
-                        countryRestoreReason: reason,
-                        probes: nil
-                    )
-                }
-            }
+            let guessed = resolvedGeocodedISO == nil ? "（没有在线识别结果，按坐标估计，边境附近可能不准）" : ""
+            presentActionConfirmation(
+                action: "apply",
+                point: point,
+                countryAction: .restore,
+                countryRestoreReason: RegionDiagnosticsReader.countryFile().locked
+                    ? "目标位于中国大陆\(guessed)：本次仅修改 GPS，并用本 App 的备份解锁还原国家码缓存"
+                    : "目标位于中国大陆\(guessed)：本次仅修改 GPS 定位，不锁定国家码",
+                probes: nil
+            )
         case .unknown:
             let alert = NSAlert()
             alert.alertStyle = .informational
             alert.messageText = "无法自动识别该坐标所属国家"
-            alert.informativeText = "当前网络未返回逆地理结果，且该坐标不在内置国家边界内。你可以先仅修改 GPS（保持现有国家码设置不变），或在顶部「国家码」下拉框中手动选择后再应用。"
+            alert.informativeText = "当前网络未返回逆地理结果，且该坐标不在内置国家边界内。你可以先仅修改 GPS（保持现有国家码设置不变），或在「目标国家」中手动选择后再应用。"
             alert.addButton(withTitle: "仅修改 GPS（保持原国家码）")
-            alert.addButton(withTitle: "按 US（美国）同步")
             alert.addButton(withTitle: "取消")
             alert.beginSheetModal(for: window) { [weak self] response in
                 guard let self else { return }
@@ -4432,10 +5114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                         countryRestoreReason: nil,
                         probes: nil
                     )
-                case .alertSecondButtonReturn:
-                    self.runPreflightAndConfirm(point: point, targetCC: "US")
                 default:
-                    self.setStatus(StatusMessage(title: "已取消", detail: "可在左侧下拉框手动选择目标国家后再应用。", tone: .neutral))
+                    self.setStatus(StatusMessage(title: "已取消", detail: "可在「目标国家」中手动选择后再应用。", tone: .neutral))
                 }
             }
         }
@@ -4472,9 +5152,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         lastPreflightProbes = probes
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "当前网络环境可能导致苹果地图黑格或 Siri 不可用"
+        let exitMismatchOnly = RegionDiagnosticsReader.isExitMismatchOnly(targetCountry: targetCountry, probes: probes)
+        alert.messageText = exitMismatchOnly ? "VPN 出口与目标国家不一致" : "当前网络环境可能导致苹果地图黑格或 Siri 不可用"
         let bulletText = reasons.map { "• \($0)" }.joined(separator: "\n")
-        alert.informativeText = """
+        alert.informativeText = exitMismatchOnly ? bulletText : """
         \(bulletText)
 
         建议先在代理软件开启 TUN / 增强模式并接管 *.ls.apple.com。为避免地图加载不出，你可以先仅修改 GPS 定位（不改动现有国家码状态）、打开环境诊断，或复制 AI 排障提示词交给本机 AI Agent 帮你自动修好代理配置。
@@ -4494,13 +5175,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         aiBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
         aiBtn.sizeToFit()
         alert.accessoryView = aiBtn
-        alert.addButton(withTitle: "仅修改 GPS 定位（安全）")
-        alert.addButton(withTitle: "打开环境诊断与规则")
-        alert.addButton(withTitle: "仍要同步国家码（\(targetCountry)）")
+        enum Choice { case cancel, gpsOnly, diagnose, sync }
+        // With only the exit country differing, GPS alone would add a third mismatch, so changing the VPN comes first.
+        let choices: [(String, Choice)] = exitMismatchOnly
+            ? [("取消，先换 VPN", .cancel), ("仍同步到 \(targetCountry)", .sync), ("仅修改 GPS", .gpsOnly)]
+            : [("仅修改 GPS", .gpsOnly), ("打开环境诊断", .diagnose), ("仍同步到 \(targetCountry)", .sync), ("取消", .cancel)]
+        for (title, choice) in choices {
+            let button = alert.addButton(withTitle: title)
+            if choice == .cancel, !exitMismatchOnly { button.keyEquivalent = "\u{1b}" }
+        }
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
-            switch response {
-            case .alertFirstButtonReturn:
+            let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            switch choices.indices.contains(index) ? choices[index].1 : .cancel {
+            case .cancel:
+                self.setStatus(StatusMessage(title: "已取消", detail: "此次没有更改系统定位设置。", tone: .neutral))
+            case .gpsOnly:
                 self.presentActionConfirmation(
                     action: "apply",
                     point: point,
@@ -4508,10 +5198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     countryRestoreReason: nil,
                     probes: probes
                 )
-            case .alertSecondButtonReturn:
-                self.setStatus(StatusMessage(title: "已暂停应用", detail: "请先在「环境诊断与修复」中核对代理规则与 TUN 模式。", tone: .neutral))
+            case .diagnose:
+                self.setStatus(StatusMessage(title: "已暂停应用", detail: "请先在「环境诊断」中核对代理规则与 TUN 模式。", tone: .neutral))
                 self.openDiagnosticsClicked()
-            default:
+            case .sync:
                 self.presentActionConfirmation(
                     action: "apply",
                     point: point,
@@ -4543,13 +5233,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         if action == "apply" {
             if let cc = applyingCountryCode {
                 let probeLine: String
-                if let pep = probes?.pepGcc, probes?.mapsTileReachable == true {
-                    probeLine = "✓ 网络预检通过（Apple 出口：\(pep) · 国际地图连通）\n"
-                } else {
-                    probeLine = ""
-                }
+                let unchecked = resolvedGeocodedISO == nil
+                probeLine = (probes.map { RegionDiagnosticsReader.preflightSummary(targetCountry: cc, probes: $0) + "\n" } ?? "")
+                    + (unchecked ? "⚠ 没能联网核对这个坐标属于哪个国家，请自行确认与 \(cc) 一致。\n" : "")
                 alert.informativeText = String(
-                    format: "%@\n纬度 %.6f · 经度 %.6f\n海外地区同步（Beta）：%@（备份并锁定 countryd 缓存 + 清理地图缓存）\n%@\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
+                    format: "%@\n纬度 %.6f · 经度 %.6f\n海外地区同步：%@（备份并锁定 countryd 缓存 + 清理地图缓存）\n%@\n确认后由 macOS 请求管理员授权。定位和国家码会自动生效，通常不用重启；定位可能中断几秒。",
                     point.name, point.lat, point.lon, cc, probeLine
                 )
                 let currentLocale = SystemLocaleSwitcher.currentAppleLocale()
@@ -4566,17 +5254,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     cb.sizeToFit()
                     alert.accessoryView = cb
                     localeCheckbox = cb
+                } else if currentRegion != cc, SystemLocaleSwitcher.hasBackup(defaults: defaults) {
+                    alert.informativeText += "\n\n系统地区仍是本 App 之前改成的 \(currentRegion)，这次不会改动；点「恢复定位」会还原。"
                 }
             } else {
-                let note = countryRestoreReason ?? "仅修改系统 GPS 定位，保持当前国家码状态不变"
+                let lockedCountry = countryAction == .keep && RegionDiagnosticsReader.countryFile().locked
+                    ? defaults.dictionary(forKey: "lastOperation")?["countryCode"] as? String : nil
+                let note = countryRestoreReason ?? (lockedCountry.map { "仅修改定位，国家码仍锁定为 \($0)" } ?? "仅修改系统 GPS 定位，保持当前国家码状态不变")
                 alert.informativeText = String(
-                    format: "%@\n纬度 %.6f · 经度 %.6f\n（%@）\n\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
+                    format: "%@\n纬度 %.6f · 经度 %.6f\n（%@）\n\n确认后由 macOS 请求管理员授权。定位服务会自动刷新，定位可能中断几秒，通常不用重启。",
                     point.name, point.lat, point.lon, note
                 )
             }
+            if countryAction == .restore, SystemLocaleSwitcher.hasBackup(defaults: defaults) {
+                alert.informativeText += "\n\n先前由本 App 改过的系统地区（AppleLocale）也会一并还原。"
+            }
+            if let reminder = TimeZoneAdvice.reminder(
+                system: .current, targetID: resolvedTimeZoneID, now: Date(),
+                automatic: TimeZoneAdvice.isAutomatic(settings: try? Data(contentsOf: URL(fileURLWithPath: "/Library/Preferences/com.apple.timezone.auto.plist")))
+            ) {
+                alert.informativeText += "\n\n" + reminder
+            }
         } else {
             let localeNote = SystemLocaleSwitcher.hasBackup(defaults: defaults) ? "与系统地区（AppleLocale）" : ""
-            alert.informativeText = "将还原首次应用前备份的系统定位配置、国家码缓存\(localeNote)，解除锁定并清理地图缓存。完成后请重启 Mac。"
+            alert.informativeText = "将还原首次应用前备份的系统定位配置、国家码缓存\(localeNote)，解除锁定并清理地图缓存。定位和国家码会自动刷新，定位可能中断几秒；系统地区要重启 Mac 后才完全还原。"
         }
 
         alert.addButton(withTitle: action == "apply" ? "应用位置" : "恢复设置")
@@ -4594,7 +5295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 detail: "请完成系统授权。",
                 tone: .busy
             ))
+            let recordBefore = self.defaults.dictionary(forKey: "lastOperation")
+            self.defaults.set(OperationResult.started(action, previous: recordBefore), forKey: "lastOperation")
             DispatchQueue.global(qos: .userInitiated).async {
+                let run: HelperRun
                 do {
                     let (status, text) = try PrivilegedAction.run(
                         action,
@@ -4602,214 +5306,189 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                         lon: point.lon,
                         countryAction: countryAction
                     )
-                    DispatchQueue.main.async {
-                        if status != 0 {
-                            self.setBusy(false)
-                            if text.contains("(-128)") {
-                                self.setStatus(StatusMessage(title: "已取消", detail: "此次没有更改系统定位设置。", tone: .neutral))
-                                return
-                            }
-                            let cleaned = LocationUILogic.cleanPrivilegedError(text)
-                            var detailText = cleaned.isEmpty ? "操作失败，请重试。" : cleaned
-                            if action == "restore",
-                               let restoredLocale = SystemLocaleSwitcher.restoreIfBackedUp(defaults: self.defaults) {
-                                detailText += "\n（已独立将系统地区还原为 \(restoredLocale)）"
-                            }
-                            self.setStatus(StatusMessage(
-                                title: "操作未完成",
-                                detail: detailText,
-                                tone: .error
-                            ))
-                            self.refreshDiagnosticsButtonBadge()
-                            return
-                        }
-                        guard let outcome = HelperResponseParser.parse(text) else {
-                            self.setBusy(false)
-                            let cleaned = LocationUILogic.cleanPrivilegedError(text)
-                            var detailText = "未收到完整成功结果，请检查后重试。\n" + cleaned
-                            if action == "restore",
-                               let restoredLocale = SystemLocaleSwitcher.restoreIfBackedUp(defaults: self.defaults) {
-                                detailText += "\n（已独立将系统地区还原为 \(restoredLocale)）"
-                            }
-                            self.setStatus(StatusMessage(
-                                title: "操作未完成",
-                                detail: detailText,
-                                tone: .error
-                            ))
-                            self.refreshDiagnosticsButtonBadge()
-                            return
-                        }
-
-                        if outcome.baseAction == "applied" {
-                            self.savedPlaces = LocationUILogic.mergeSavedPlace(self.savedPlaces, inserting: point)
-                            self.persistSavedPlaces()
-                            self.renderSavedPlacesUI()
-                        }
-
-                        var restoredLocaleText: String?
-                        if action == "restore" {
-                            restoredLocaleText = SystemLocaleSwitcher.restoreIfBackedUp(defaults: self.defaults)
-                        }
-                        let restoredLocaleNote = restoredLocaleText.map { "，系统地区已还原为 \($0)" } ?? ""
-
-                        if outcome.baseAction == "nothing" {
-                            self.defaults.removeObject(forKey: "lastOperation")
-                            switch outcome.country {
-                            case .restored:
-                                self.setStatus(StatusMessage(title: "正在清理地图缓存并刷新地理服务…", detail: "即将完成恢复。", tone: .busy))
-                                self.clearGeoServicesCacheAsync(terminateMaps: true) { removed, _, _ in
-                                    self.setBusy(false)
-                                    let cacheNote = removed > 0 ? "，已清理 \(removed) 项地图缓存" : ""
-                                    self.setRestartRecommended(true)
-                                    self.setStatus(StatusMessage(
-                                        title: "国家码已解锁还原 · 请重启",
-                                        detail: "未发现定位备份，但已解锁并还原 countryd 国家码缓存\(restoredLocaleNote)\(cacheNote)。请重启 Mac 生效。",
-                                        tone: .success
-                                    ))
-                                    self.refreshDiagnosticsButtonBadge()
-                                }
-                                return
-                            case .error(let msg):
-                                self.setBusy(false)
-                                self.setRestartRecommended(restoredLocaleText != nil)
-                                self.setStatus(StatusMessage(
-                                    title: "国家码恢复失败",
-                                    detail: "未发现定位备份，且国家码缓存还原失败：\(msg)\(restoredLocaleNote)",
-                                    tone: .error
-                                ))
-                                self.refreshDiagnosticsButtonBadge()
-                                return
-                            default:
-                                self.setBusy(false)
-                                if let restoredLocaleText {
-                                    self.setRestartRecommended(true)
-                                    self.setStatus(StatusMessage(
-                                        title: "系统地区已还原 · 请重启",
-                                        detail: "未发现定位备份，但已将系统地区还原为 \(restoredLocaleText)。请重启 Mac 生效。",
-                                        tone: .success
-                                    ))
-                                } else {
-                                    self.setRestartRecommended(false)
-                                    self.setStatus(StatusMessage(
-                                        title: "没有可恢复的备份",
-                                        detail: "未发现本工具的原始备份，此次未修改定位。",
-                                        tone: .neutral
-                                    ))
-                                }
-                                self.refreshDiagnosticsButtonBadge()
-                                return
-                            }
-                        }
-
-                        var switchedLocaleNote = ""
-                        if shouldSwitchLocale,
-                           outcome.baseAction == "applied",
-                           case .applied(let appliedCC) = outcome.country {
-                            let switched = SystemLocaleSwitcher.switchRegion(to: appliedCC, defaults: self.defaults)
-                            switchedLocaleNote = "，并已将系统地区设为 \(switched.updated)（保留中文）"
-                        }
-
-                        if outcome.baseAction == "applied" || outcome.baseAction == "restored" {
-                            var last = point.toDictionary()
-                            last["action"] = outcome.baseAction
-                            last["date"] = ISO8601DateFormatter().string(from: Date())
-                            last["osVersion"] = ProcessInfo.processInfo.operatingSystemVersionString
-                            self.defaults.set(last, forKey: "lastOperation")
-                        }
-
-                        let finishStatus: (String) -> Void = { cacheNote in
-                            self.setBusy(false)
-                            self.refreshDiagnosticsButtonBadge()
-
-                            if outcome.baseAction == "location_error" {
-                                self.setRestartRecommended(outcome.country == .restored || restoredLocaleText != nil)
-                                let locMsg = outcome.locationError ?? "定位恢复失败"
-                                self.setStatus(StatusMessage(
-                                    title: "国家码已解锁还原 · 定位恢复失败",
-                                    detail: "已成功解锁并还原 countryd 国家码缓存\(restoredLocaleNote)\(cacheNote)，但定位配置恢复失败：\(locMsg)",
-                                    tone: .error
-                                ))
-                                return
-                            }
-
-                            self.setRestartRecommended(true)
-                            switch (outcome.baseAction, outcome.country) {
-                            case ("applied", .applied(let cc)):
-                                self.setStatus(StatusMessage(
-                                    title: "定位与海外地区（\(cc)）已写入 · 请重启",
-                                    detail: "已备份并锁定 countryd 为 \(cc)\(switchedLocaleNote)\(cacheNote)。请点击下方「立即重启 Mac」，重启后打开本机地图验证（勿以 iPhone 查找 With You 为准）。",
-                                    tone: .success
-                                ))
-                            case ("applied", .restored):
-                                self.setStatus(StatusMessage(
-                                    title: "定位已写入 · 国家码已还原 · 请重启",
-                                    detail: "已还原原 countryd 国家码缓存并解锁\(cacheNote)。请重启 Mac 生效。",
-                                    tone: .success
-                                ))
-                            case ("applied", .skippedMissing):
-                                self.setStatus(StatusMessage(
-                                    title: "定位已写入 · 跳过国家码 · 请重启",
-                                    detail: "系统定位已写入；本机暂未生成 countryCodeCache.plist，已跳过国家码步骤与地区切换\(cacheNote)。请重启 Mac 生效。",
-                                    tone: .success
-                                ))
-                            case ("applied", .error(let msg)):
-                                self.setStatus(StatusMessage(
-                                    title: "定位已写入 · 国家码处理失败",
-                                    detail: "系统定位已写入成功（重启后生效），但国家码缓存操作未完成：\(msg)",
-                                    tone: .error
-                                ))
-                            case ("restored", .restored):
-                                self.setStatus(StatusMessage(
-                                    title: "定位与地区均已恢复 · 请重启",
-                                    detail: "已还原系统定位、原 countryd 缓存（已解锁）\(restoredLocaleNote)\(cacheNote)。请点击下方「立即重启 Mac」生效。",
-                                    tone: .success
-                                ))
-                            case ("restored", .error(let msg)):
-                                self.setStatus(StatusMessage(
-                                    title: "定位已恢复 · 国家码解锁失败",
-                                    detail: "系统定位已恢复\(restoredLocaleNote)\(cacheNote)，但国家码缓存解锁/还原失败：\(msg)",
-                                    tone: .error
-                                ))
-                            default:
-                                self.setStatus(StatusMessage(
-                                    title: outcome.baseAction == "applied" ? "配置已写入 · 请重启" : "原设置已恢复 · 请重启",
-                                    detail: "保存工作后，可点击下方「立即重启 Mac」\(restoredLocaleNote)\(cacheNote)，重启后在本机苹果地图验证。",
-                                    tone: .success
-                                ))
-                            }
-                        }
-
-                        let shouldClearGeoCache: Bool
-                        switch outcome.country {
-                        case .applied, .restored:
-                            shouldClearGeoCache = true
-                        default:
-                            shouldClearGeoCache = (outcome.baseAction == "restored")
-                        }
-                        if shouldClearGeoCache {
-                            self.setStatus(StatusMessage(title: "正在清理地图缓存并刷新地理服务…", detail: "即将完成。", tone: .busy))
-                            self.clearGeoServicesCacheAsync(terminateMaps: true) { removed, _, _ in
-                                let cacheNote = removed > 0 ? "，已清理 \(removed) 项地图缓存" : ""
-                                finishStatus(cacheNote)
-                            }
-                        } else {
-                            finishStatus("")
-                        }
-                    }
+                    run = HelperRun(status: status, text: text)
                 } catch {
-                    DispatchQueue.main.async {
+                    // Thrown only before the authorization is asked for.
+                    run = .notStarted(LocationUILogic.cleanPrivilegedError(error.localizedDescription))
+                }
+                DispatchQueue.main.async {
+                    guard case .finished(let outcome) = run else {
+                        return self.operationStopped(run, action: action, recordBefore: recordBefore)
+                    }
+                    if outcome.baseAction == "applied" {
+                        self.savedPlaces = LocationUILogic.mergeSavedPlace(self.savedPlaces, inserting: point)
+                        self.persistSavedPlaces()
+                        self.renderSavedPlacesUI()
+                    }
+
+                    var restoredLocaleText: String?
+                    var restoredLocaleNote = ""
+                    if RegionRestorePolicy.shouldRestoreRegion(
+                        action: action,
+                        baseAction: outcome.baseAction,
+                        countryRestoreRequested: countryAction == .restore,
+                        country: outcome.country
+                    ) {
+                        (restoredLocaleText, restoredLocaleNote) = self.restoreSystemRegion()
+                    }
+                    let lockedWithoutBackup = countryAction == .restore && outcome.country == .none && !SystemActions.isPreview
+                        && RegionDiagnosticsReader.countryFile().locked
+
+                    var notes = OperationResult.Notes()
+                    notes.region = restoredLocaleNote
+                    notes.regionChanged = restoredLocaleText != nil
+                    if lockedWithoutBackup { notes.locked = "。注意：国家码文件仍被锁定，但没有本 App 的备份，因此没有还原" }
+                    if shouldSwitchLocale, outcome.baseAction == "applied", case .applied(let appliedCC) = outcome.country {
+                        let switched = SystemLocaleSwitcher.switchRegion(to: appliedCC, defaults: self.defaults)
+                        notes.region = switched.map { "，系统地区已设为 \($0.updated)（保留中文）" } ?? "，但系统地区没有切换成功（可在环境诊断中重试）"
+                        notes.regionChanged = switched != nil
+                    }
+
+                    let request: OperationResult.CountryRequest
+                    switch countryAction {
+                    case .apply(let code): request = .apply(code)
+                    case .keep: request = .keep
+                    case .restore: request = .restore
+                    }
+                    if let record = OperationResult.record(
+                        outcome, request: request, lockedWithoutBackup: lockedWithoutBackup, previous: recordBefore
+                    ) {
+                        var last = point.toDictionary()
+                        last["date"] = ISO8601DateFormatter().string(from: Date())
+                        last["osVersion"] = ProcessInfo.processInfo.operatingSystemVersionString
+                        // An unconfirmed restore keeps the place and date of the operation it was meant to undo.
+                        self.defaults.set(last.merging(record) { $1 }, forKey: "lastOperation")
+                    } else {
+                        self.defaults.removeObject(forKey: "lastOperation")
+                    }
+
+                    let finish: (String) -> Void = { cacheNote in
+                        notes.cache = cacheNote
                         self.setBusy(false)
-                        var detailText = LocationUILogic.cleanPrivilegedError(error.localizedDescription)
-                        if action == "restore",
-                           let restoredLocale = SystemLocaleSwitcher.restoreIfBackedUp(defaults: self.defaults) {
-                            detailText += "\n（已独立将系统地区还原为 \(restoredLocale)）"
-                        }
-                        self.setStatus(StatusMessage(title: "操作未完成", detail: detailText, tone: .error))
                         self.refreshDiagnosticsButtonBadge()
+                        if SystemActions.isPreview {
+                            self.showResult(StatusMessage(
+                                title: action == "restore" ? "预览：模拟恢复成功" : "预览：模拟应用成功",
+                                detail: "没有修改这台 Mac 的定位或国家码，不需要重启。",
+                                tone: .success
+                            ))
+                            return
+                        }
+                        let summary = OperationResult.summary(outcome, notes: notes)
+                        let pending = PendingRestart.update(self.pendingRestart(), after: outcome, regionChanged: notes.regionChanged)
+                        self.defaults.set(PendingRestart.stored(pending, date: Date()), forKey: "pendingRestart")
+                        self.setRestartRecommended(summary.needsRestart)
+                        self.showResult(self.addingDriftNote(StatusMessage(
+                            title: summary.status.title,
+                            detail: summary.status.detail + (summary.needsRestart ? "" : PendingRestart.note(pending)),
+                            tone: summary.status.tone
+                        )))
+                        self.driftState = .matching
+                        self.updateDriftMonitor()
+                    }
+
+                    let shouldClearGeoCache: Bool
+                    switch outcome.country {
+                    case .applied, .restored:
+                        shouldClearGeoCache = true
+                    default:
+                        shouldClearGeoCache = (outcome.baseAction == "restored")
+                    }
+                    if shouldClearGeoCache {
+                        self.setStatus(StatusMessage(title: "正在清理地图缓存并刷新地理服务…", detail: "即将完成。", tone: .busy))
+                        self.clearGeoServicesCacheAsync(terminateMaps: true) { cleanup in finish(cleanup.note) }
+                    } else {
+                        finish("")
                     }
                 }
             }
         }
+    }
+
+    /// Every run without a result ends here, so that the record, the buttons and the drift alert always agree.
+    private func operationStopped(_ run: HelperRun, action: String, recordBefore: [String: Any]?) {
+        defaults.set(OperationResult.stopped(run, action: action, previous: recordBefore), forKey: "lastOperation")
+        setBusy(false)
+        switch run {
+        case .notStarted(nil), .finished:
+            setStatus(StatusMessage(title: "已取消", detail: "此次没有更改系统定位设置。", tone: .neutral))
+        case .notStarted(let message?), .failed(let message):
+            // The system region needs no helper, so a restore puts it back on its own.
+            let region = action == "restore" ? restoreSystemRegion().note : ""
+            setRestartRecommended(false)
+            showResult(addingDriftNote(StatusMessage(title: "操作未完成", detail: OperationResult.adding(region, to: message), tone: .error)))
+        }
+        updateDriftMonitor()
+        refreshDiagnosticsButtonBadge()
+    }
+}
+
+/// One deleted place. Each has its own undo entry, so the button in the message never undoes unrelated typing.
+final class DeletionUndo {
+    let place: SavedPlace
+    let index: Int
+    init(place: SavedPlace, index: Int) {
+        self.place = place
+        self.index = index
+    }
+}
+
+/// Reads the current system location once and reports nil when access is refused or nothing arrives.
+final class OneShotLocationProbe: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private var operation: PostRestartCheck.Operation?
+    private var earliest = Date()
+    private var latest: CLLocation?
+    private var completion: ((CLLocation?) -> Void)?
+
+    func start(for operation: PostRestartCheck.Operation, completion: @escaping (CLLocation?) -> Void) {
+        self.operation = operation
+        // A location cached from before the change would say nothing about the current state.
+        earliest = max(Date().addingTimeInterval(-60), operation.date)
+        self.completion = completion
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.delegate = self // reports the current authorization right away
+        // Long enough for the user to answer the permission dialog.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in self?.finish() }
+    }
+
+    func cancel() {
+        completion = nil
+        manager.stopUpdatingLocation()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard completion != nil else { return }
+        switch manager.authorizationStatus {
+        case .notDetermined: manager.requestWhenInUseAuthorization()
+        case .denied, .restricted: finish()
+        default: manager.startUpdatingLocation()
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard completion != nil, let operation,
+              let location = locations.last(where: { $0.horizontalAccuracy >= 0 && $0.timestamp >= earliest }) else { return }
+        let isFirst = latest == nil
+        latest = location
+        if PostRestartCheck.isNear(operation.point, lat: location.coordinate.latitude, lon: location.coordinate.longitude) {
+            finish()
+        } else if isFirst {
+            // A service that has just started may need a moment, so one reading elsewhere is not the verdict.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.finish() }
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if (error as? CLError)?.code == .locationUnknown { return }
+        finish()
+    }
+
+    private func finish() {
+        manager.stopUpdatingLocation()
+        let done = completion
+        completion = nil
+        done?(latest)
     }
 }
 

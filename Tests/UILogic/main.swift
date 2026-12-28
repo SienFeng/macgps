@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 
 var passed = 0
 func expect(_ condition: Bool, _ message: String) {
@@ -130,6 +132,22 @@ test("Amap, Apple Maps, and Google Maps share links parse directly or request sh
     }
 }
 
+test("Google links in mainland China are moved from the shifted street map to the real place") {
+    func parse(_ link: String) -> (point: LocationPoint, converted: Bool)? {
+        guard case .mapLink(.parsed(let point, let converted, "Google 地图")) = LocationUILogic.classifySearchQuery(link) else { return nil }
+        return (point, converted)
+    }
+    let tower = LocationPoint(lat: 31.2419464, lon: 121.4952604, name: "") // OpenStreetMap, WGS-84
+    let place = parse("https://www.google.com/maps/place/x/@31.2396,121.4971,17z/data=!3m1!4b1!4m6!3m5!1s0x0!8m2!3d31.239752!4d121.499588")
+    expect(place?.converted == true && PostRestartCheck.distance(tower, lat: place!.point.lat, lon: place!.point.lon) < 60, "a place was 480 metres off")
+    expect(parse("https://www.google.com/maps/@31.239752,121.499588,17z")?.point == place?.point, "street map view")
+    for unchanged in [
+        "https://www.google.com/maps/@31.2419,121.4952,700m/data=!3m1!1e3", // satellite pictures are not shifted
+        "https://maps.google.com/?q=31.2419,121.4952",                      // usually a GPS reading sent by another app
+        "https://www.google.com/maps/place/x/data=!3d35.658581!4d139.745433", "https://www.google.com/maps/@22.2793,114.1628,15z",
+    ] { expect(parse(unchanged)?.converted == false, unchanged) }
+}
+
 test("Restart status codes map cleanly to initiated, cancelled, permission guidance, and fallback") {
     expect(LocationUILogic.restartOutcome(for: 0) == .initiated, "noErr initiates restart")
     expect(LocationUILogic.restartOutcome(for: -128) == .cancelled, "user cancel handled")
@@ -176,8 +194,10 @@ test("Saved places support favorites, custom name on favorite, rename, map pin t
 
 test("Map provider catalog resolves tiles, subdomains, dark variants, TMS {-y}, and WGS-84/GCJ-02 display coordinates") {
     expect(MapProviderCatalog.builtInProviders.count >= 8, "built-in catalog offers rich providers")
-    expect(MapProviderCatalog.defaultProvider.id == .amapStandard, "default map provider is Amap street")
-    expect(MapProviderCatalog.resolveStored(providerIDRaw: nil, customDict: nil).provider.id == .amapStandard, "unset stored provider falls back to Amap street")
+    expect(MapProviderCatalog.defaultProvider.id == .googleSatellite, "default map provider is Google satellite")
+    expect(MapProviderCatalog.resolveStored(providerIDRaw: nil, customDict: nil).provider.id == .googleSatellite, "unset stored provider falls back to Google satellite")
+    expect(MapProviderCatalog.resolveStored(providerIDRaw: "google_standard", customDict: nil).provider.id == .googleStandard, "an explicitly saved Google street choice is kept")
+    expect(MapProviderCatalog.resolveStored(providerIDRaw: "amap_standard", customDict: nil).provider.id == .amapStandard, "an explicitly saved Amap choice is kept")
     let amap = MapProviderCatalog.provider(for: .amapStandard, customConfig: nil)
     expect(amap.usesTileOverlay && amap.coordinateSystem == .gcj02, "Amap uses GCJ-02 tile overlay")
 
@@ -188,13 +208,18 @@ test("Map provider catalog resolves tiles, subdomains, dark variants, TMS {-y}, 
         expect(false, "Amap must be tileOverlay")
     }
 
-    let carto = MapProviderCatalog.provider(for: .cartoVoyager, customConfig: nil)
-    expect(carto.supportsDarkTileVariant && carto.coordinateSystem == .wgs84, "CARTO supports dark tiles and WGS-84")
-    if case .tileOverlay(let spec) = carto.kind {
-        let light = spec.resolvedURL(x: 1, y: 2, z: 3, isDark: false)?.absoluteString ?? ""
-        let dark = spec.resolvedURL(x: 1, y: 2, z: 3, isDark: true)?.absoluteString ?? ""
-        expect(light.contains("/voyager/3/1/2@2x.png") && dark.contains("/dark_all/3/1/2@2x.png"), "CARTO switches light/dark URL")
+    // Since 25 September 2026 CARTO only sends "API KEY REQUIRED" pictures to a client without a key.
+    expect(MapProviderCatalog.resolveStored(providerIDRaw: "carto_voyager", customDict: nil).provider == MapProviderCatalog.defaultProvider, "a saved CARTO choice falls back to a map that works")
+    expect(!MapProviderCatalog.builtInProviders.contains { if case .tileOverlay(let spec) = $0.kind { return spec.urlTemplate.contains("cartocdn") } else { return false } }, "CARTO is no longer offered")
+    if case .success(let own) = CustomMapProviderConfig.validated(name: "CARTO", urlTemplate: "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=aB3", subdomainsText: "", maxZoom: 19, coordinateSystem: .wgs84),
+       case .tileOverlay(let spec) = MapProviderCatalog.customProvider(from: own).kind {
+        expect(spec.resolvedURL(x: 1, y: 2, z: 3, isDark: true)?.absoluteString == "https://basemaps.cartocdn.com/rastertiles/voyager/3/1/2.png?key=aB3", "the address from its documentation, with an own key, is accepted as a custom source")
+    } else {
+        expect(false, "a template with a key is accepted")
     }
+
+    let twoLooks = TileOverlaySpec(urlTemplate: "https://example.com/light/{z}/{x}/{y}.png", darkURLTemplate: "https://example.com/dark/{z}/{x}/{y}.png", subdomains: [], minZoom: 0, maxZoom: 18, coordinateSystem: .wgs84)
+    expect(twoLooks.resolvedURL(x: 1, y: 2, z: 3, isDark: false)?.path == "/light/3/1/2.png" && twoLooks.resolvedURL(x: 1, y: 2, z: 3, isDark: true)?.path == "/dark/3/1/2.png", "light and dark tiles come from their own address")
 
     // GCJ-02 provider shifts Beijing display coord and round-trips back to WGS-84 accurately
     let wLat = 39.908722, wLon = 116.397499
@@ -237,6 +262,16 @@ test("Custom map provider config validates templates, subdomains, schemes, and p
     }
 }
 
+test("Suggestions match saved places without regard to case, accents or width") {
+    func place(_ id: String, _ name: String) -> SavedPlace { SavedPlace(id: id, lat: 1, lon: 1, name: name, isFavorite: false, showPin: false) }
+    let places = [place("1", "San José · California"), place("2", "圣何塞"), place("3", "东京")]
+    expect(LocationUILogic.matchingPlaces(places, query: " san jose ").map(\.id) == ["1"], "accents and case")
+    expect(LocationUILogic.matchingPlaces(places, query: "圣何").map(\.id) == ["2"], "part of a Chinese name")
+    expect(LocationUILogic.matchingPlaces(places, query: "  ").isEmpty, "blank text matches nothing")
+    expect(!LocationUILogic.nameMatches("无锡", query: "无锡学院"), "the city is not the school that was searched for")
+    expect(LocationUILogic.nameMatches("江南大学（蠡湖校区）", query: " 江南大学 "), "a longer name still matches")
+}
+
 test("Nominatim parser and provider disclosure text work cleanly") {
     let json = #"[{"name":"天安门","display_name":"天安门, 东城区, 北京市, 中国","lat":"39.908722","lon":"116.397499"},{"name":"无效点","display_name":"Bad","lat":"999","lon":"0"}]"#
     let items = NominatimSearchParser.parse(data: Data(json.utf8), fallbackQuery: "天安门")
@@ -245,7 +280,7 @@ test("Nominatim parser and provider disclosure text work cleanly") {
     let appleText = LocationUILogic.disclosureText(mapProvider: MapProviderCatalog.provider(for: .appleStandard, customConfig: nil), searchEngine: .appleMaps)
     expect(appleText == LocationUILogic.privacyDisclosure, "Apple Maps keeps standard disclosure")
 
-    let amapText = LocationUILogic.disclosureText(mapProvider: MapProviderCatalog.defaultProvider, searchEngine: .nominatim)
+    let amapText = LocationUILogic.disclosureText(mapProvider: MapProviderCatalog.provider(for: .amapStandard, customConfig: nil), searchEngine: .nominatim)
     expect(amapText.contains("高德地图") && amapText.contains("已自动纠偏") && amapText.contains("OSM Nominatim"), "default Amap disclosure reflects active map & search")
 }
 
@@ -340,6 +375,10 @@ test("v1.4.0-beta.2 pre-flight guard, proxy mode classifier, locale helper, tile
     expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: nil) == .missing, "nil -> missing")
     expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-cn-ssl.ls.apple.com/tile".utf8)) == .chinaAutoNavi, "CN tile detected")
     expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-ssl.ls.apple.com/tile.vf".utf8)) == .international, "International tile detected")
+    // The international manifest also names autonavi as a reverse-geocoding provider; that alone is not the China map.
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-ssl.ls.apple.com/tile.vf apple revgeo autonavi revgeo".utf8)) == .international, "autonavi provider name alone is not the CN map")
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-ssl.ls.apple.com/a https://gspe21-cn-ssl.ls.apple.com/b".utf8)) == .chinaAutoNavi, "any CN tile host still wins")
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("autonavi".utf8)) == .chinaAutoNavi, "autonavi without international hosts stays CN")
 
     // Pre-flight guard prevents black-grid maps
     let safeProbes = NetworkProbeResults(pepGcc: "US", mapsTileReachable: true, siriReachable: true, proxyMode: .tunActive)
@@ -614,6 +653,615 @@ test("v1.4.0-beta.7 detects Surge dual TUN+SystemProxy, AMFI boot-args bypass, R
         context: AITroubleshootingContext(appVersion: "1.4.0-beta.7", architecture: "Apple Silicon (arm64)", syncCountryEnabled: true, targetCountryPreference: "AUTO")
     )
     expect(prompt.contains("nvram boot-args") && prompt.contains("wloc") && prompt.contains("install.sh pcc") && prompt.contains("privatecloudcomputed"), "AI prompt covers video & enableMacosAI troubleshooting checklist")
+}
+
+test("IP location parser accepts complete results and rejects rate limits, errors, and malformed data") {
+    func parse(_ status: Int?, _ json: String?) -> Result<IPLocationResult, IPLocationError> {
+        IPLocationParser.parse(status: status, data: json.map { Data($0.utf8) })
+    }
+    let good = #"{"ip":"203.0.113.7","city":"Tokyo","region":"Tokyo","country_code":"jp","country_name":"Japan","latitude":35.6895,"longitude":139.6917,"timezone":"Asia/Tokyo"}"#
+    guard case .success(let tokyo) = parse(200, good) else { return expect(false, "valid result parses") }
+    expect(tokyo.timeZoneID == "Asia/Tokyo", "time zone is kept for the pre-apply reminder")
+    expect(tokyo.countryCode == "JP" && tokyo.point.lat == 35.6895 && tokyo.point.lon == 139.6917, "country and coordinates are read")
+    expect(tokyo.point.name == "Tokyo · Japan（出口 IP）", "city and region with the same name are shown once")
+    expect(!String(describing: tokyo).contains("203.0.113.7"), "the IP address itself is never kept")
+
+    expect(parse(429, good) == .failure(.rateLimited), "HTTP 429 is a rate limit")
+    expect(parse(200, #"{"error":true,"reason":"RateLimited"}"#) == .failure(.rateLimited), "rate limit reported in the body")
+    expect(parse(200, #"{"error":true,"reason":"Reserved IP Address"}"#) == .failure(.unavailable), "service error in the body")
+    expect(parse(500, good) == .failure(.unavailable) && parse(nil, nil) == .failure(.unavailable), "server and network failures")
+    for bad in [
+        "<html>", "[]",
+        #"{"country_code":"JP"}"#,
+        #"{"country_code":"JP","latitude":null,"longitude":null}"#,
+        #"{"country_code":"JP","latitude":95,"longitude":0}"#,
+        #"{"country_code":"JPN","latitude":35,"longitude":139}"#,
+        #"{"latitude":35,"longitude":139}"#,
+    ] {
+        expect(parse(200, bad) == .failure(.malformed), "malformed result rejected: \(bad)")
+    }
+    expect(parse(200, good + String(repeating: " ", count: 70_000)) == .failure(.malformed), "oversized response rejected")
+    guard case .success(let bare) = parse(200, #"{"country_code":"US","latitude":37.7,"longitude":-97.8}"#) else { return expect(false, "city is optional") }
+    expect(bare.point.name == "US（出口 IP）", "falls back to the country code as the name")
+}
+
+test("Follow-IP policy never trusts an unprotected or dropped connection and flags country conflicts") {
+    expect(!IPFollowPolicy.isProtected(.directOrRouter), "a direct connection is unprotected")
+    for mode in [ProxyModeKind.tunActive, .tunAndSystemProxy, .systemProxyOnly] {
+        expect(IPFollowPolicy.isProtected(mode), "VPN or proxy counts as protected")
+    }
+    func assess(_ before: ProxyModeKind, _ after: ProxyModeKind, _ apple: String?) -> IPFollowPolicy.Assessment {
+        IPFollowPolicy.assess(before: before, after: after, countryCode: "JP", appleCountryCode: apple)
+    }
+    expect(assess(.tunActive, .tunActive, "JP") == .ready(note: nil), "matching sources are ready")
+    expect(assess(.tunActive, .directOrRouter, "JP") == .connectionDropped, "VPN dropping during the lookup discards the result")
+    expect(assess(.tunActive, .systemProxyOnly, "JP") == .connectionDropped, "losing the VPN but keeping a proxy also discards the result")
+    expect(assess(.tunActive, .tunActive, "US") == .countryConflict(apple: "US"), "different countries need confirmation")
+    if case .ready(let note?) = assess(.tunActive, .tunActive, nil) {
+        expect(note.contains("苹果"), "an unavailable Apple check is disclosed")
+    } else { expect(false, "missing Apple check stays usable with a note") }
+    if case .ready(let note?) = assess(.systemProxyOnly, .systemProxyOnly, "JP") {
+        expect(note.contains("代理"), "proxy-only mode is disclosed")
+    } else { expect(false, "proxy-only mode stays usable with a note") }
+    expect(assess(.directOrRouter, .directOrRouter, "JP") == .ready(note: nil), "an explicitly confirmed direct lookup is allowed")
+}
+
+test("Zooming past a provider's deepest level enlarges the right part of its deepest tile") {
+    let native = TileOverzoom.source(x: 9, y: 6, z: 4, maxZoom: 4)
+    expect(native == .init(x: 9, y: 6, z: 4, divisions: 1, column: 0, row: 0), "native levels are requested unchanged")
+    let deeper = TileOverzoom.source(x: 39, y: 26, z: 6, maxZoom: 4)
+    expect(deeper == .init(x: 9, y: 6, z: 4, divisions: 4, column: 3, row: 2), "deeper levels map to a cell of the ancestor tile")
+
+    // 8×8 tile: red top-left, green top-right, blue bottom-left, white bottom-right.
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let info = CGImageAlphaInfo.premultipliedLast.rawValue
+    let canvas = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info)!
+    for (r, g, b, x, y) in [(1.0, 0.0, 0.0, 0, 4), (0.0, 1.0, 0.0, 4, 4), (0.0, 0.0, 1.0, 0, 0), (1.0, 1.0, 1.0, 4, 0)] {
+        canvas.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+        canvas.fill(CGRect(x: x, y: y, width: 4, height: 4))
+    }
+    let png = NSMutableData()
+    let encoder = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(encoder, canvas.makeImage()!, nil)
+    CGImageDestinationFinalize(encoder)
+
+    // Samples the far corner of each quadrant, away from the blended edges.
+    func corner(column: Int, row: Int) -> [UInt8] {
+        let source = TileOverzoom.Source(x: 0, y: 0, z: 0, divisions: 2, column: column, row: row)
+        guard let data = TileOverzoom.enlarge(png as Data, source: source),
+              let decoder = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(decoder, 0, nil), image.width == 8, image.height == 8 else { return [] }
+        let out = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32, space: space, bitmapInfo: info)!
+        out.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+        let pixels = out.data!.bindMemory(to: UInt8.self, capacity: 256)
+        let offset = (row == 0 ? 0 : 7) * 32 + (column == 0 ? 0 : 7) * 4
+        return (0..<3).map { pixels[offset + $0] > 127 ? 1 : 0 }
+    }
+    expect(corner(column: 0, row: 0) == [1, 0, 0], "top-left cell")
+    expect(corner(column: 1, row: 0) == [0, 1, 0], "top-right cell")
+    expect(corner(column: 0, row: 1) == [0, 0, 1], "bottom-left cell")
+    expect(corner(column: 1, row: 1) == [1, 1, 1], "bottom-right cell")
+    expect(TileOverzoom.enlarge(Data("not an image".utf8), source: deeper) == nil, "undecodable data is a failure")
+
+    // Satellite sources answer uncovered areas with an all-black tile instead of an error.
+    expect(!TileOverzoom.isBlack(png as Data), "a real tile is not a placeholder")
+    expect(!TileOverzoom.isBlack(Data("not an image".utf8)), "undecodable data is not a placeholder")
+    canvas.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+    canvas.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+    let black = NSMutableData()
+    let blackEncoder = CGImageDestinationCreateWithData(black, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(blackEncoder, canvas.makeImage()!, nil)
+    CGImageDestinationFinalize(blackEncoder)
+    expect(TileOverzoom.isBlack(black as Data), "an all-black tile is a placeholder")
+}
+
+test("Google satellite is selectable, keeps labels aligned in China, and marks black tiles as missing") {
+    let google = MapProviderCatalog.resolveStored(providerIDRaw: "google_satellite", customDict: nil).provider
+    expect(google.id == .googleSatellite && google.attribution == "© Google", "saved Google satellite choice is restored")
+    expect(MapProviderCatalog.builtInProviders.contains { $0.id == .googleSatellite }, "Google satellite is offered in the menu")
+    guard case .tileOverlay(let spec) = google.kind else { return expect(false, "Google satellite uses tiles") }
+    let url = spec.resolvedURL(x: 1, y: 2, z: 3, isDark: false)?.absoluteString ?? ""
+    expect(url.contains("lyrs=y") && url.contains("gl=cn") && spec.coordinateSystem == .gcj02, "gl=cn imagery is paired with GCJ-02")
+    expect(spec.blackMeansMissing, "satellite falls back when imagery is missing")
+    if case .tileOverlay(let street) = MapProviderCatalog.provider(for: .googleStandard, customConfig: nil).kind {
+        expect(!street.blackMeansMissing, "street maps never fall back")
+    }
+}
+
+test("Country cache reader finds the Wi-Fi country under both field layouts") {
+    func uid(_ n: Int) -> [String: Any] { ["CF$UID": n] }
+    func cache(_ root: [String: Any]) -> Data {
+        let archive: [String: Any] = [
+            "$archiver": "NSKeyedArchiver", "$version": 100000, "$top": ["root": uid(1)],
+            "$objects": ["$null", root, ["NS.objects": [uid(3)]], "CN", ["NS.objects": [uid(5)]], ["CountryCode": uid(3)]] as [Any],
+        ]
+        return try! PropertyListSerialization.data(fromPropertyList: archive, format: .xml, options: 0)
+    }
+    // macOS 15 stores plain codes; the location and cell lists point at $null when empty.
+    let current = RegionDiagnosticsReader.parseCountrydData(cache([
+        "CombinedEstimate": uid(4), "LocalCountryCodesWiFiAPs": uid(2), "LocalCountryCodesLocation": uid(0),
+    ]))
+    expect(current?.combined == ["CN"] && current?.wifi == ["CN"], "plain Wi-Fi codes are read")
+    let older = RegionDiagnosticsReader.parseCountrydData(cache(["CombinedEstimate": uid(4), "LocalCountryEstimatesWiFiAPs": uid(4)]))
+    expect(older?.wifi == ["CN"], "estimate-style Wi-Fi entries still work")
+    let none = RegionDiagnosticsReader.parseCountrydData(cache(["CombinedEstimate": uid(4), "LocalCountryCodesWiFiAPs": uid(0)]))
+    expect(none?.combined == ["CN"] && none?.wifi == [], "no Wi-Fi evidence stays empty")
+}
+
+test("Preflight flags an exit country that differs from the target") {
+    func probes(_ pep: String?) -> NetworkProbeResults {
+        NetworkProbeResults(pepGcc: pep, mapsTileReachable: true, siriReachable: true, proxyMode: .tunActive)
+    }
+    guard case .risky(let reasons) = RegionDiagnosticsReader.assessPreflight(targetCountry: "JP", probes: probes("US")) else {
+        return expect(false, "a US exit is not a pass for Japan")
+    }
+    expect(reasons.count == 1 && reasons[0].contains("US") && reasons[0].contains("JP"), "names both countries")
+    expect(RegionDiagnosticsReader.isExitMismatchOnly(targetCountry: "JP", probes: probes("US")), "maps are fine, only the exit differs")
+    expect(!RegionDiagnosticsReader.isExitMismatchOnly(targetCountry: "JP", probes: probes("CN")), "a CN exit stays a map risk")
+    expect(!RegionDiagnosticsReader.isExitMismatchOnly(targetCountry: "JP", probes: probes(nil)), "an unknown exit is not a mismatch")
+    expect(RegionDiagnosticsReader.assessPreflight(targetCountry: "jp", probes: probes("JP")) == .safe, "matching exit passes")
+}
+
+test("Manual countries that contradict the point and offline guesses both need confirmation") {
+    let r = CoordinateCountryResolver.self
+    expect(r.manualConflict(preference: "JP", geocodedISO: "US", lat: 39.7, lon: -105.0) == "US", "JP with a point in the US conflicts")
+    expect(r.manualConflict(preference: "JP", geocodedISO: nil, lat: 40.7, lon: -74.0) == "US", "offline estimate still catches it")
+    expect(r.manualConflict(preference: "JP", geocodedISO: "JP", lat: 35.6, lon: 139.7) == nil, "matching choice is silent")
+    expect(r.manualConflict(preference: "AUTO", geocodedISO: "US", lat: 40.7, lon: -74.0) == nil, "automatic never conflicts")
+    expect(r.manualConflict(preference: "JP", geocodedISO: nil, lat: 47.9, lon: 106.9) == nil, "an unknown country cannot conflict")
+    expect(r.isUnconfirmedGuess(preference: "AUTO", geocodedISO: nil, lat: 32.51, lon: -117.03), "Tijuana offline is only a guess")
+    expect(r.isUnconfirmedGuess(preference: "AUTO", geocodedISO: nil, lat: 43.12, lon: 131.89), "Vladivostok offline is only a guess")
+    expect(!r.isUnconfirmedGuess(preference: "AUTO", geocodedISO: "MX", lat: 32.51, lon: -117.03), "a geocoded country is confirmed")
+    expect(!r.isUnconfirmedGuess(preference: "US", geocodedISO: nil, lat: 40.7, lon: -74.0), "a manual choice is confirmed")
+    expect(!r.isUnconfirmedGuess(preference: "AUTO", geocodedISO: nil, lat: 22.3, lon: 114.17), "Hong Kong uses an accurate border")
+    expect(!r.isUnconfirmedGuess(preference: "AUTO", geocodedISO: nil, lat: 47.9, lon: 106.9), "no guess was made")
+}
+
+test("Time zone reminder compares clocks all year round") {
+    let ny = TimeZone(identifier: "America/New_York")!
+    let january = Date(timeIntervalSince1970: 1_768_000_000)
+    expect(TimeZoneAdvice.reminder(system: ny, targetID: "America/New_York", now: january, automatic: false) == nil, "same zone")
+    expect(TimeZoneAdvice.reminder(system: ny, targetID: "America/Toronto", now: january, automatic: false) == nil, "same clock under another name")
+    expect(TimeZoneAdvice.reminder(system: ny, targetID: "America/Bogota", now: january, automatic: false) != nil, "same offset in winter but not in summer")
+    let tokyo = TimeZoneAdvice.reminder(system: ny, targetID: "Asia/Tokyo", now: january, automatic: false)
+    expect(tokyo?.contains("America/New_York") == true && tokyo?.contains("Asia/Tokyo") == true, "names both zones")
+    expect(TimeZoneAdvice.reminder(system: ny, targetID: nil, now: january, automatic: false) == nil, "unknown target stays quiet")
+    expect(TimeZoneAdvice.reminder(system: ny, targetID: "Not/AZone", now: january, automatic: false) == nil, "invalid target stays quiet")
+    let automatic = TimeZoneAdvice.reminder(system: ny, targetID: "Asia/Tokyo", now: january, automatic: true)
+    expect(automatic?.contains("自动时区") == true && automatic?.contains("中调整") == false, "automatic zone needs no manual change")
+    let on = try! PropertyListSerialization.data(fromPropertyList: ["Active": 1], format: .binary, options: 0)
+    let off = try! PropertyListSerialization.data(fromPropertyList: ["Active": 0], format: .binary, options: 0)
+    expect(TimeZoneAdvice.isAutomatic(settings: on) && !TimeZoneAdvice.isAutomatic(settings: off) && !TimeZoneAdvice.isAutomatic(settings: nil), "automatic zone switch")
+}
+
+test("Region setting is restored whenever the country code is, but not after a failure") {
+    let p = RegionRestorePolicy.self
+    expect(p.shouldRestoreRegion(action: "restore", baseAction: "restored", countryRestoreRequested: true, country: .restored), "restore")
+    expect(p.shouldRestoreRegion(action: "restore", baseAction: "location_error", countryRestoreRequested: true, country: .restored), "restore keeps its independent region step")
+    expect(p.shouldRestoreRegion(action: "apply", baseAction: "applied", countryRestoreRequested: true, country: .restored), "sync turned off or mainland target")
+    expect(p.shouldRestoreRegion(action: "apply", baseAction: "applied", countryRestoreRequested: true, country: .none), "no country backup left")
+    expect(!p.shouldRestoreRegion(action: "apply", baseAction: "applied", countryRestoreRequested: true, country: .error("x")), "country restore failed")
+    expect(!p.shouldRestoreRegion(action: "apply", baseAction: "applied", countryRestoreRequested: false, country: .applied("US")), "syncing")
+    expect(!p.shouldRestoreRegion(action: "apply", baseAction: "applied", countryRestoreRequested: false, country: .none), "GPS only keeps the region")
+}
+
+test("Post-restart check runs once per applied location and judges country and distance") {
+    let applied = Date(timeIntervalSince1970: 1_000_000)
+    let stamp = ISO8601DateFormatter().string(from: applied)
+    var last: [String: Any] = ["action": "applied", "lat": 39.73915, "lon": -104.9847, "name": "Denver", "date": stamp, "countryCode": "US"]
+    let c = PostRestartCheck.self
+    guard let op = c.appliedBeforeRestart(lastOperation: last, bootTime: applied.addingTimeInterval(60)) else { return expect(false, "restart detected") }
+    expect(op.countryCode == "US" && op.stamp == stamp && op.point.lat == 39.73915, "operation is read back")
+    expect(c.appliedBeforeRestart(lastOperation: last, bootTime: applied.addingTimeInterval(-60)) == nil, "not restarted yet")
+    last["action"] = "restored"
+    expect(c.appliedBeforeRestart(lastOperation: last, bootTime: applied.addingTimeInterval(60)) == nil, "restored needs no check")
+    expect(c.appliedBeforeRestart(lastOperation: nil, bootTime: applied) == nil, "no history")
+
+    expect(c.countryProblem(expected: "US", present: true, locked: true, combined: ["US"], wifi: ["US"]) == nil, "intact")
+    expect(c.countryProblem(expected: nil, present: true, locked: false, combined: ["CN"], wifi: ["CN"]) == nil, "country was never synced")
+    expect(c.countryProblem(expected: "US", present: true, locked: false, combined: ["CN"], wifi: ["CN"])?.contains("CN") == true, "overwritten")
+    expect(c.countryProblem(expected: "US", present: true, locked: false, combined: ["US"], wifi: []) != nil, "unlocked")
+    expect(c.countryProblem(expected: "US", present: true, locked: true, combined: [], wifi: []) != nil, "unreadable is not a pass")
+    expect(c.countryProblem(expected: "US", present: false, locked: false, combined: [], wifi: []) != nil, "missing")
+
+    expect(c.isNear(op.point, lat: 39.7392, lon: -104.985), "single-precision rounding is accepted")
+    expect(!c.isNear(op.point, lat: 39.83, lon: -104.9847), "ten kilometres away fails")
+    expect(c.isNear(LocationPoint(lat: 0, lon: 179.9999, name: ""), lat: 0, lon: -179.9999), "date line")
+}
+
+test("Diagnostics warn about Wi-Fi CN, hide absent GeoIP, and offer a region action that matches its title") {
+    func snap(_ combined: [String], _ wifi: [String], geoIP: [String] = []) -> RegionDiagnosticsSnapshot {
+        RegionDiagnosticsSnapshot(
+            localeIdentifier: "zh-Hans_US", systemRegionCode: "US", pepGcc: "US", countrydCombined: combined, countrydWiFi: wifi,
+            countrydGeoIP: geoIP, countrydLocked: false, countrydPresent: true, geoServicesCountryCode: "US", tileGroupStatus: .international
+        )
+    }
+    let r = RegionDiagnosticsReader.self
+    expect(r.countrydReportsChina(snap(["US"], ["US", "CN"])), "Wi-Fi alone counts")
+    expect(!r.countrydReportsChina(snap(["US"], ["US"])), "clean")
+    expect(r.localIssueCount(for: snap(["US"], ["CN"])) == r.localIssueCount(for: snap(["US"], ["US"])) + 1, "counted as an issue")
+    expect(r.adviceText(for: snap(["US"], ["CN"])).contains("仍在广播 CN"), "explained")
+    expect(!r.countrydSummary(snap(["US"], [])).contains("GeoIP"), "absent GeoIP is hidden")
+    expect(r.countrydSummary(snap(["US"], [], geoIP: ["DE"])).contains("GeoIP：DE"), "present GeoIP is shown")
+    expect(r.regionAction(region: "JP", hasBackup: true) == .restore, "a backup is always restored")
+    expect(r.regionAction(region: "US", hasBackup: true) == .restore, "restore from a supported region")
+    expect(r.regionAction(region: "US", hasBackup: false) == .openSettings, "nothing to change")
+    expect(r.regionAction(region: "CN", hasBackup: false) == .switchRegion, "switch")
+}
+
+test("App versions follow semantic ordering") {
+    let ordered = ["1.3", "1.4.0-alpha", "1.4.0-beta.2", "1.4.0-beta.7", "v1.4.0-beta.10", "1.4.0-beta.10.1", "1.4.0-rc.1", "1.4.0", "1.4.1-beta.1", "1.10.0"]
+    for (a, b) in zip(ordered, ordered.dropFirst()) { expect(AppVersion(a)! < AppVersion(b)! && !(AppVersion(b)! < AppVersion(a)!), "\(a) < \(b)") }
+    expect(!(AppVersion("v1.4")! < AppVersion("1.4.0+5")!) && !(AppVersion("1.4.0+5")! < AppVersion("v1.4")!), "same version")
+    for bad in ["", "v", "latest", "1.x", "1.4.0-", "1..2", "1.2.3.4", "-1"] { expect(AppVersion(bad) == nil, "rejects \(bad)") }
+}
+
+test("Release feed offers only newer, verifiable packages from this repository") {
+    let hash = String(repeating: "a", count: 64)
+    func asset(name: String = "MacGPS.zip", digest: String? = nil, url: String? = nil, size: Int = 10) -> [String: Any] {
+        ["name": name, "state": "uploaded", "size": size, "digest": digest ?? "sha256:\(hash)",
+         "browser_download_url": url ?? "https://github.com/SienFeng/macgps/releases/download/x/\(name)"]
+    }
+    func release(_ tag: String, test: Bool = false, draft: Bool = false, assets: [[String: Any]]) -> [String: Any] {
+        ["tag_name": tag, "draft": draft, "prerelease": test, "html_url": "https://github.com/SienFeng/macgps/releases/tag/\(tag)", "assets": assets]
+    }
+    func check(_ releases: [[String: Any]], current: String = "1.4.0-beta.7") -> ReleaseFeed.Outcome {
+        ReleaseFeed.evaluate(data: try! JSONSerialization.data(withJSONObject: releases), status: 200, current: current)
+    }
+    func package(_ assets: [[String: Any]]) -> AppRelease.Package? {
+        guard case .available(let found) = check([release("v2.0.0", assets: assets)]) else { return nil }
+        return found.package
+    }
+    expect(check([]) == .noRelease, "empty repository")
+    expect(check([release("v1.4.0-beta.7", test: true, assets: [asset()])]) == .upToDate, "same version")
+    expect(check([release("v9.0.0", draft: true, assets: [asset()])]) == .noRelease, "drafts are ignored")
+    if case .available(let found) = check([release("v1.4.0-beta.9", test: true, assets: [asset()]), release("v1.4.0-beta.10", test: true, assets: [asset(), asset(name: "SHA256.txt")])]) {
+        expect(found.version == "1.4.0-beta.10" && found.package?.sha256 == hash && found.package?.size == 10, "newest wins with its package")
+    } else { expect(false, "newer test version is offered") }
+    expect(check([release("v1.5.0-beta.1", test: true, assets: [asset()])], current: "1.4.0") == .noRelease, "stable users are not moved to test versions")
+
+    expect(package([asset()]) != nil, "good package")
+    expect(package([asset(url: "https://github.com/someone/else/releases/download/x/MacGPS.zip")]) == nil, "foreign repository")
+    expect(package([asset(url: "https://example.com/SienFeng/macgps/releases/download/x/MacGPS.zip")]) == nil, "foreign host")
+    expect(package([asset(url: "http://github.com/SienFeng/macgps/releases/download/x/MacGPS.zip")]) == nil, "no TLS")
+    expect(package([asset(digest: "")]) == nil, "no checksum")
+    expect(package([asset(size: 900_000_000)]) == nil, "oversized")
+    expect(package([asset(), asset(name: "Other.zip")]) == nil, "ambiguous")
+
+    expect(ReleaseFeed.evaluate(data: nil, status: nil, current: "1.0") == .failed("无法连接 GitHub，请检查网络或 VPN。"), "offline")
+    if case .failed(let text) = ReleaseFeed.evaluate(data: Data(), status: 403, current: "1.0") { expect(text.contains("限制"), "rate limit") } else { expect(false, "rate limit") }
+    if case .failed = ReleaseFeed.evaluate(data: Data("{}".utf8), status: 200, current: "1.0") {} else { expect(false, "malformed") }
+}
+
+test("Ignored preflight warnings are not shown as a passed check") {
+    func probes(_ exit: String) -> NetworkProbeResults {
+        NetworkProbeResults(pepGcc: exit, mapsTileReachable: true, siriReachable: true, proxyMode: .tunActive)
+    }
+    expect(RegionDiagnosticsReader.preflightSummary(targetCountry: "US", probes: probes("US")).hasPrefix("✓"), "matching exit passes")
+    expect(RegionDiagnosticsReader.preflightSummary(targetCountry: "JP", probes: probes("US")).hasPrefix("⚠"), "mismatch stays a warning")
+}
+
+test("A failed country sync is still known after the restart") {
+    var last = LocationPoint(lat: 1, lon: 2, name: "x").toDictionary()
+    last["action"] = "applied"
+    last["date"] = "2026-01-01T00:00:00Z"
+    last["countryFailure"] = "failed"
+    expect(PostRestartCheck.appliedBeforeRestart(lastOperation: last, bootTime: Date())?.countryFailure == "failed", "failure kept")
+}
+
+test("Helper replies tell whether the location service was refreshed") {
+    let p = HelperResponseParser.self
+    expect(p.parse("applied|country_applied:US|service_refreshed") == ParsedHelperOutcome(baseAction: "applied", country: .applied("US"), service: .refreshed), "with country")
+    expect(p.parse("restored|service_pending:系统不允许") == ParsedHelperOutcome(baseAction: "restored", country: .none, service: .pending("系统不允许")), "without country")
+    expect(p.parse("applied|country_error:x|service_refreshed") == ParsedHelperOutcome(baseAction: "applied", country: .error("x"), service: .refreshed), "after a country failure")
+    expect(p.parse("applied|country_restored|extra|service_refreshed") == nil && p.parse("applied|unknown") == nil, "unknown parts are not a success")
+}
+
+test("A restart is asked for only when something still needs it") {
+    func run(_ reply: String, _ notes: OperationResult.Notes = .init()) -> (status: StatusMessage, needsRestart: Bool) {
+        OperationResult.summary(HelperResponseParser.parse(reply)!, notes: notes)
+    }
+    let gps = run("applied|service_refreshed")
+    expect(!gps.needsRestart && gps.status.title == "定位已更新" && !gps.status.detail.contains("重启"), "location only")
+    expect(!run("restored|service_refreshed").needsRestart, "restored location only")
+    let refused = run("applied|service_pending:系统不允许刷新定位服务")
+    expect(refused.needsRestart && refused.status.title.contains("请重启") && refused.status.detail.contains("系统不允许刷新定位服务"), "falls back to a restart with the reason")
+    expect(run("applied").needsRestart, "an unknown service state is not called active")
+    let country = run("applied|country_applied:US|service_refreshed")
+    expect(country.needsRestart && country.status.title.contains("国家码待重启") && country.status.detail.contains("US"), "country code still needs one")
+    let failed = run("applied|country_error:权限受限|service_refreshed")
+    expect(!failed.needsRestart && failed.status.tone == .error && failed.status.detail.contains("权限受限"), "country failure stays an error")
+    var region = OperationResult.Notes()
+    region.region = "，系统地区已还原"
+    region.regionChanged = true
+    expect(run("restored|service_refreshed", region).needsRestart, "region needs one")
+    expect(run("nothing").status.title == "没有可恢复的备份" && !run("nothing").needsRestart, "nothing to restore")
+    expect(run("nothing|country_restored").status.detail.contains("定位没有改动"), "does not claim the location was restored")
+    expect(run("location_error:x|country_restored").status.tone == .error, "failed location restore")
+}
+
+test("A country code that could not be put back is remembered until it is") {
+    func record(_ reply: String, _ request: OperationResult.CountryRequest, locked: Bool = false, previous: [String: Any]? = nil) -> [String: Any]? {
+        OperationResult.record(HelperResponseParser.parse(reply)!, request: request, lockedWithoutBackup: locked, previous: previous)
+    }
+    let point = LocationPoint(lat: 1, lon: 2, name: "x").toDictionary().merging(["date": "2026-01-01T00:00:00Z"]) { $1 }
+    // Sync turned off, but the old country stays locked: the check after the restart must not pass.
+    let off = record("applied|country_error:写入失败|service_refreshed", .restore)!
+    let check = PostRestartCheck.appliedBeforeRestart(lastOperation: point.merging(off) { $1 }, bootTime: Date())
+    expect(check?.countryFailure?.contains("写入失败") == true && check?.countryCode == nil, "failure reaches the check")
+    expect(record("applied|service_refreshed", .restore, locked: true)?["countryRestoreFailed"] as? Bool == true, "foreign lock")
+    // The location was restored, the country code was not.
+    let restored = record("restored|country_error:写入失败|service_refreshed", .restore)!
+    let status = LocationUILogic.initialStatus(for: LocationPoint(lat: 1, lon: 2, name: "x"), lastOperation: restored)
+    expect(status.tone == .error && status.detail.contains("写入失败"), "shown at the next launch")
+    expect(record("applied|service_refreshed", .keep, previous: off)?["countryRestoreFailed"] as? Bool == true, "GPS only does not clear it")
+    expect(record("nothing|country_error:x", .restore)?["countryFailure"] != nil, "kept without a location backup")
+    expect(record("nothing|country_restored", .restore, previous: restored) == nil, "cleared once it worked")
+    // Ordinary results.
+    expect(record("applied|country_applied:US|service_refreshed", .apply("US"))?["countryCode"] as? String == "US", "synced")
+    expect(record("applied|country_error:x|service_refreshed", .apply("US"))?["countryFailure"] != nil, "sync failed")
+    expect(record("applied|service_refreshed", .keep, previous: ["countryCode": "US"])?["countryCode"] as? String == "US", "earlier lock still expected")
+    expect(record("restored|country_restored|service_refreshed", .restore)?["countryFailure"] == nil, "clean restore")
+}
+
+test("A locked country file is not enough when Apple Maps still uses China") {
+    let c = PostRestartCheck.self
+    expect(c.countryProblem(expected: "US", present: true, locked: true, combined: ["US"], wifi: ["US"], mapsUseChina: true)?.contains("苹果地图") == true, "reported")
+    expect(c.countryProblem(expected: "CN", present: true, locked: true, combined: ["CN"], wifi: ["CN"], mapsUseChina: true) == nil, "China was the target")
+}
+
+test("A result found by its address is not called a different place") {
+    let m = LocationUILogic.resultMatches
+    expect(m("外滩", "中国 · 上海", "上海外滩") && m("外滩", "中国 · 上海", "上海 外滩") && m("江南大学", "", "江南大学"), "matches")
+    expect(!m("无锡", "中国 · 江苏 · 无锡", "无锡 学院") && !m("无锡", "中国 · 江苏", "无锡学院"), "the city is not the school")
+}
+
+test("A refreshed country code needs no restart") {
+    func run(_ reply: String, _ notes: OperationResult.Notes = .init()) -> (status: StatusMessage, needsRestart: Bool) {
+        OperationResult.summary(HelperResponseParser.parse(reply)!, notes: notes)
+    }
+    expect(HelperResponseParser.parse("applied|country_applied:US|country_pending:x|service_refreshed")
+        == ParsedHelperOutcome(baseAction: "applied", country: .applied("US"), service: .refreshed, countryService: .pending("x")), "both services are read")
+    let applied = run("applied|country_applied:US|country_refreshed|service_refreshed")
+    expect(!applied.needsRestart && applied.status.title == "定位与国家码已更新" && !applied.status.detail.contains("重启"), "applied")
+    let restored = run("restored|country_restored|country_refreshed|service_refreshed")
+    expect(!restored.needsRestart && !restored.status.detail.contains("重启"), "restored")
+    expect(!run("nothing|country_restored|country_refreshed").needsRestart, "country only")
+    let refused = run("applied|country_applied:US|country_pending:系统不允许|service_refreshed")
+    expect(refused.needsRestart && refused.status.detail.contains("系统不允许"), "refused refresh falls back")
+    expect(run("applied|country_applied:US|country_refreshed|service_pending:x").needsRestart, "location still waits")
+    var region = OperationResult.Notes()
+    region.regionChanged = true
+    let withRegion = run("applied|country_applied:US|country_refreshed|service_refreshed", region)
+    expect(withRegion.needsRestart && withRegion.status.title.contains("系统地区待重启"), "region still waits")
+}
+
+test("Only a location that should be in effect is checked") {
+    let boot = Date(timeIntervalSince1970: 1_000_000)
+    func active(_ action: String, after: TimeInterval, refreshed: Bool) -> Bool {
+        var last = LocationPoint(lat: 1, lon: 2, name: "x").toDictionary()
+        last["action"] = action
+        last["date"] = ISO8601DateFormatter().string(from: boot.addingTimeInterval(after))
+        if refreshed { last["serviceRefreshed"] = true }
+        return PostRestartCheck.activeOperation(lastOperation: last, bootTime: boot) != nil
+    }
+    expect(active("applied", after: 60, refreshed: true), "refreshed at once")
+    expect(!active("applied", after: 60, refreshed: false), "waiting for a restart")
+    expect(active("applied", after: -60, refreshed: false), "restarted since")
+    expect(!active("restored", after: 60, refreshed: true), "a real location is never read")
+    let record = OperationResult.record(HelperResponseParser.parse("applied|service_refreshed")!, request: .keep, lockedWithoutBackup: false, previous: nil)
+    expect(record?["serviceRefreshed"] as? Bool == true, "remembered")
+}
+
+test("Drift is reported once, and an unreadable location is not called safe") {
+    let s = DriftState.self
+    func notice(_ from: DriftState, _ near: Bool?) -> StatusMessage? { s.notice(from: from, to: s.next(after: from, isNear: near), place: "x") }
+    expect(notice(.matching, true) == nil, "quiet while fine")
+    expect(notice(.matching, false)?.tone == .error, "drift")
+    expect(notice(.drifted, false) == nil && notice(.drifted, nil) == nil && s.next(after: .drifted, isNear: nil) == .drifted, "not repeated, not cleared")
+    expect(notice(.drifted, true)?.tone == .success, "recovered")
+    expect(notice(.matching, nil) == nil && notice(.unreadable(1), nil)?.tone == .error && notice(.unreadable(2), nil) == nil, "second miss is reported once")
+    let p = LocationPoint(lat: 35, lon: 139, name: "x")
+    expect(PostRestartCheck.isNear(p, lat: 35.0005, lon: 139) && !PostRestartCheck.isNear(p, lat: 35.005, lon: 139), "half a kilometre is not near")
+}
+
+test("A deleted place can be put back") {
+    let a = SavedPlace(id: "a", lat: 1, lon: 1, name: "a", isFavorite: true, showPin: true)
+    let b = SavedPlace(id: "b", lat: 2, lon: 2, name: "b", isFavorite: true, showPin: false)
+    let c = SavedPlace(id: "c", lat: 3, lon: 3, name: "c", isFavorite: false, showPin: false)
+    let l = LocationUILogic.self
+    expect(l.restorePlace(b, at: 1, in: [a, c]) == [a, b, c], "same position")
+    expect(l.restorePlace(c, at: 9, in: [a]) == [a, c], "list became shorter")
+    let again = SavedPlace(id: "new", lat: 2, lon: 2, name: "b2", isFavorite: false, showPin: false)
+    expect(l.restorePlace(b, at: 0, in: [again]) == [again] && l.restorePlace(a, at: 0, in: [a]) == [a], "no duplicates")
+}
+
+test("A restart that is still needed survives later changes and relaunches") {
+    let p = PendingRestart.self
+    func after(_ previous: Set<PendingRestart>, _ reply: String, region: Bool = false) -> Set<PendingRestart> {
+        p.update(previous, after: HelperResponseParser.parse(reply)!, regionChanged: region)
+    }
+    let country = after([], "applied|country_applied:US|country_pending:x|service_refreshed")
+    expect(country == [.country], "country waits")
+    expect(after(country, "applied|service_refreshed") == [.country], "GPS only does not finish it")
+    expect(after(country, "applied|country_applied:JP|country_refreshed|service_refreshed").isEmpty, "a later refresh does")
+    expect(after([], "restored|service_pending:x") == [.location] && after([.location], "applied|service_refreshed").isEmpty, "location")
+    expect(after([], "applied|service_refreshed", region: true) == [.region] && after([.region], "restored|country_restored|country_refreshed|service_refreshed") == [.region], "region")
+    expect(after([], "nothing").isEmpty && after([], "applied|country_error:x|service_refreshed").isEmpty, "unchanged parts")
+    let now = Date(timeIntervalSince1970: 1_000_000), stored = p.stored(country, date: now)
+    expect(p.load(stored, bootTime: now.addingTimeInterval(-9)) == [.country] && p.load(stored, bootTime: now.addingTimeInterval(9)).isEmpty && p.load(nil, bootTime: now).isEmpty, "until the restart")
+    expect(p.note([.region, .country]).contains("国家码和系统地区") && p.note([]).isEmpty, "note")
+}
+
+test("Country problems are shown at launch for an applied location too") {
+    let point = LocationPoint(lat: 1, lon: 2, name: "x")
+    func status(_ record: [String: Any]?) -> StatusMessage { LocationUILogic.initialStatus(for: point, lastOperation: point.toDictionary().merging(record ?? [:]) { $1 }) }
+    func record(_ reply: String, _ request: OperationResult.CountryRequest, locked: Bool = false, previous: [String: Any]? = nil) -> [String: Any]? {
+        OperationResult.record(HelperResponseParser.parse(reply)!, request: request, lockedWithoutBackup: locked, previous: previous)
+    }
+    let off = status(record("applied|country_error:写入失败|service_refreshed", .restore))
+    expect(off.tone == .error && off.detail.contains("写入失败") && off.detail.contains("恢复定位"), "restore failed")
+    let sync = record("applied|country_error:失败|service_refreshed", .apply("JP"), previous: ["countryCode": "US"])
+    expect(status(sync).detail.contains("JP"), "sync failed")
+    expect(record("applied|service_refreshed", .keep, previous: sync)?["countryFailure"] != nil, "GPS only does not hide it")
+    let foreign = status(record("applied|service_refreshed", .restore, locked: true))
+    expect(foreign.tone == .neutral && !foreign.detail.contains("重试"), "a lock of another tool is not a retry loop")
+    let failed = OperationResult.summary(HelperResponseParser.parse("location_error:x|service_refreshed")!, notes: .init())
+    expect(failed.status.tone == .error && !failed.status.detail.contains("国家码"), "nothing is claimed about the country")
+}
+
+test("Every IP service is read, and an answer without a city is marked") {
+    func parse(_ source: IPLocationSource, _ json: String) -> IPLocationResult? { try? IPLocationParser.parse(source, status: 200, data: Data(json.utf8)).get() }
+    let who = parse(.ipwho, #"{"ip":"203.0.113.7","success":true,"country":"Japan","country_code":"JP","region":"Tokyo","city":"Tokyo","latitude":35.68,"longitude":139.69,"timezone":{"id":"Asia/Tokyo"}}"#)
+    let info = parse(.ipinfo, #"{"ip":"203.0.113.7","city":"Tokyo","region":"Tokyo","country":"JP","loc":"35.6895,139.6917","timezone":"Asia/Tokyo"}"#)
+    expect(who?.countryCode == "JP" && who?.timeZoneID == "Asia/Tokyo" && who?.hasCity == true, "ipwho.is")
+    expect(info?.point.lat == 35.6895 && info?.point.lon == 139.6917 && info?.place == "Tokyo · Japan", "ipinfo.io")
+    expect(who?.exitTag != nil && who?.exitTag == info?.exitTag && !String(describing: info).contains("203.0.113.7"), "same exit, address not kept")
+    expect(IPLocationParser.parse(.ipwho, status: 200, data: Data(#"{"success":false,"message":"You've hit the monthly limit"}"#.utf8)) == .failure(.rateLimited), "limit")
+    expect(parse(.ipinfo, #"{"country":"JP","loc":"35.6"}"#) == nil && parse(.ipinfo, #"{"country":"JP","loc":"a,b"}"#) == nil, "broken pair")
+    expect(parse(.ipapi, #"{"country_code":"US","latitude":37.751,"longitude":-97.822}"#)?.hasCity == false, "middle of the country")
+}
+
+test("The exit location is the one the other sources support") {
+    func at(_ country: String, _ lat: Double, _ lon: Double, city: Bool = true, exit: Int? = 1) -> Result<IPLocationResult, IPLocationError> {
+        .success(IPLocationResult(point: LocationPoint(lat: lat, lon: lon, name: "x"), countryCode: country, place: "x", timeZoneID: nil, hasCity: city, exitTag: exit))
+    }
+    func choose(_ r: [Result<IPLocationResult, IPLocationError>], _ apple: String? = "US") -> IPLocationConsensus.Choice? { try? IPLocationConsensus.choose(r, appleCountry: apple).get() }
+    let denver = at("US", 39.73915, -104.9847), near = at("US", 39.7392, -104.985), la = at("US", 34.05, -118.24)
+    let two = choose([la, denver, near])
+    expect(two?.location.point.lon ?? 0 < -104 && two?.location.point.lat ?? 0 > 39 && two?.warning == nil && two?.summary.contains("3 个来源中有 2 个") == true, "majority wins over the first source")
+    expect(choose([denver, near, near])?.summary.contains("都指向") == true, "all agree")
+    expect(choose([at("US", 37.751, -97.822, city: false), denver])?.location.point.lat == 39.73915, "the middle of a country never wins")
+    expect(choose([at("US", 37.751, -97.822, city: false)])?.warning?.contains("大致中心") == true, "only a country")
+    expect(choose([denver, la])?.warning?.contains("不一致") == true, "no agreement is disclosed")
+    expect(choose([denver, .failure(.unavailable), .failure(.rateLimited)])?.warning?.contains("没有其他来源") == true, "single source")
+    let jp = at("JP", 35.68, 139.69)
+    expect(choose([jp, denver], "US")?.location.countryCode == "US" && choose([jp, denver], "JP")?.location.countryCode == "JP", "Apple decides a tie")
+    expect(choose([jp, jp, denver], "US")?.location.countryCode == "JP", "but never overrules a majority, which then needs confirmation")
+    expect(choose([denver, at("US", 39.7392, -104.985, exit: 2)])?.warning?.contains("不同线路") == true, "split routes")
+    expect(choose([at("US", 37.751, -97.822, city: false), jp], nil)?.location.countryCode == "JP", "without Apple's answer a tie goes to the country with a city")
+    // Two exits in different places can mean that one of them is the real address, so the user has to decide.
+    let london = at("GB", 51.5, -0.12, exit: 2)
+    expect(choose([denver, near, london])?.others == ["GB（x）"] && choose([denver, at("US", 34.05, -118.24, exit: 2)])?.others.count == 1, "different exits, different places")
+    expect(choose([at("US", 39.73915, -104.9847, exit: nil), london])?.others.count == 1, "unknown exit")
+    expect(choose([denver, near, at("GB", 51.5, -0.12)])?.others.isEmpty == true && choose([denver, la])?.others.isEmpty == true, "one exit, only the databases differ")
+    expect(choose([denver, at("US", 39.7392, -104.985, exit: 2)])?.others.isEmpty == true && choose([denver])?.others.isEmpty == true, "same place")
+    expect(IPLocationConsensus.choose([.failure(.unavailable), .failure(.rateLimited)], appleCountry: nil) == .failure(.rateLimited), "all failed")
+}
+
+test("Points near the border of mainland China keep their position through the conversion") {
+    let t = ChinaCoordinateTransform.self
+    func drift(_ lat: Double, _ lon: Double) -> Double {
+        let g = t.wgs84ToGcj02(lat: lat, lon: lon), w = t.gcj02ToWgs84(lat: g.lat, lon: g.lon)
+        return PostRestartCheck.distance(LocationPoint(lat: lat, lon: lon, name: ""), lat: w.lat, lon: w.lon)
+    }
+    expect(drift(47.6, 134.4) < 0.01, "was 656 metres off")
+    var worst = 0.0
+    for i in 0..<330 { for j in 0..<610 {
+        let lat = 20.5 + Double(i) * 0.1, lon = 73.6 + Double(j) * 0.1
+        // Beside Hong Kong and Macau two places share one shifted coordinate.
+        if t.isInMainlandChina(lat: lat, lon: lon), !((21.9...22.7).contains(lat) && (113.4...114.6).contains(lon)) { worst = max(worst, drift(lat, lon)) }
+    } }
+    expect(worst < 0.01, "whole mainland, worst \(worst)")
+    for (lat, lon) in [(22.30, 114.17), (25.03, 121.56), (35.68, 139.69), (51.51, -0.13)] { expect(drift(lat, lon) == 0, "outside stays unchanged") }
+}
+
+test("A lost location is an error, and an unfinished restore is never read") {
+    let lost = HelperResponseParser.parse("applied|country_applied:US|country_refreshed|service_lost")!
+    let shown = OperationResult.summary(lost, notes: .init())
+    expect(shown.status.tone == .error && !shown.needsRestart && shown.status.title == "定位没有生效", "shown as failure")
+    expect(PendingRestart.update([.location], after: lost, regionChanged: false).isEmpty, "no pointless restart")
+    let point = LocationPoint(lat: 1, lon: 2, name: "x")
+    var last = point.toDictionary().merging(OperationResult.record(lost, request: .apply("US"), lockedWithoutBackup: false, previous: nil)!) { $1 }
+    last["date"] = "2026-01-01T00:00:00Z"
+    expect(PostRestartCheck.activeOperation(lastOperation: last, bootTime: Date()) == nil, "not treated as protected")
+    expect(LocationUILogic.initialStatus(for: point, lastOperation: last).tone == .error, "still shown at launch")
+    last["locationLost"] = nil
+    expect(PostRestartCheck.activeOperation(lastOperation: last, bootTime: Date()) != nil, "in effect")
+    last["restoring"] = true
+    expect(PostRestartCheck.activeOperation(lastOperation: last, bootTime: Date()) == nil, "restore was interrupted")
+    expect(LocationUILogic.initialStatus(for: point, lastOperation: last).detail.contains("恢复定位"), "asks to finish it")
+    let foreign = HelperResponseParser.parse("applied|country_error:检测到系统国家码缓存已被其他工具锁定（uchg）|service_refreshed")!
+    expect(OperationResult.record(foreign, request: .apply("US"), lockedWithoutBackup: false, previous: nil)?["countryForeignLock"] as? Bool == true, "foreign lock is recognised")
+}
+
+test("A record only changes as far as the helper got") {
+    let point = LocationPoint(lat: 1, lon: 2, name: "x")
+    let clean: [String: Any] = point.toDictionary().merging(["action": "applied", "date": "2026-01-01T00:00:00Z", "countryCode": "US"]) { $1 }
+    let stale = clean.merging(["restoring": true]) { $1 }
+    func same(_ a: [String: Any]?, _ b: [String: Any]?) -> Bool { (a as NSDictionary?) == (b as NSDictionary?) }
+    func read(_ record: [String: Any]?) -> Bool { PostRestartCheck.activeOperation(lastOperation: record, bootTime: Date()) != nil }
+    func after(_ status: Int32, _ text: String, _ action: String, _ before: [String: Any]?) -> [String: Any]? {
+        OperationResult.stopped(HelperRun(status: status, text: text), action: action, previous: before)
+    }
+    expect(same(OperationResult.started("apply", previous: stale), stale) && !read(OperationResult.started("restore", previous: clean)), "a forced quit during a restore")
+    expect(OperationResult.started("restore", previous: nil)?["restoring"] != nil, "also without an earlier record")
+    let cancel = "0:214: execution error: 用户已取消。 (-128)"
+    expect(HelperRun(status: 1, text: cancel) == .notStarted(nil), "cancelled")
+    for before in [clean, stale, nil] {
+        for action in ["apply", "restore"] {
+            expect(same(after(1, cancel, action, before), before), "cancelling \(action) changes nothing")
+            expect(same(after(1, "0:1: execution error: The administrator user name or password was incorrect. (-60007)", action, before), before), "neither does a wrong password")
+            expect(same(OperationResult.stopped(.notStarted("缺少定位组件"), action: action, previous: before), before), "nor a missing helper")
+        }
+    }
+    expect(!read(after(1, "0:1: execution error: 写入失败 (1)", "restore", clean)), "the helper may have stopped partway")
+    expect(!read(after(0, "unexpected", "restore", clean)) && read(after(0, "unexpected", "apply", clean)), "unreadable answer")
+    expect(HelperRun(status: 1, text: "0:1: execution error: 写入失败 (1)") == .failed("写入失败"), "message")
+    let both = after(1, "0:1: execution error: 定位恢复失败：a；国家码恢复失败：b (1)", "restore", clean)
+    expect(both?["countryRestoreFailed"] as? Bool == true && !read(both), "both parts failed")
+}
+
+test("A restore that could not be confirmed stays unfinished, and its country part is remembered") {
+    let point = LocationPoint(lat: 1, lon: 2, name: "x")
+    let before: [String: Any] = point.toDictionary().merging([
+        "action": "applied", "date": "2026-01-01T00:00:00Z", "osVersion": "old", "serviceRefreshed": true, "countryCode": "US",
+    ]) { $1 }
+    func record(_ reply: String, locked: Bool = false, previous: [String: Any]?) -> [String: Any] {
+        OperationResult.record(HelperResponseParser.parse(reply)!, request: .restore, lockedWithoutBackup: locked, previous: previous)!
+    }
+    let restored = record("location_error:x|country_restored|country_refreshed", previous: before)
+    expect(PostRestartCheck.activeOperation(lastOperation: restored, bootTime: Date()) == nil, "the real location may be back")
+    expect(restored["countryCode"] == nil && restored["date"] as? String == "2026-01-01T00:00:00Z" && restored["osVersion"] as? String == "old", "place and date stay, the country is done")
+    let failed = record("location_error:x|country_error:写入失败|service_refreshed", previous: before)
+    expect(failed["countryRestoreFailed"] as? Bool == true && (failed["countryFailure"] as? String)?.contains("写入失败") == true, "country failure")
+    expect(record("location_error:x", locked: true, previous: before)["countryForeignLock"] as? Bool == true, "a lock of another tool")
+    let unknown = record("location_error:x", previous: nil)
+    expect(LocationUILogic.initialStatus(for: point, lastOperation: unknown).title == "上次恢复没有完成", "asks to finish it after the history was cleared")
+}
+
+test("Notes are added to a message without doubled punctuation") {
+    let region = "，系统地区已还原为 zh_CN"
+    expect(OperationResult.adding(region, to: "操作失败，请重试。") == "操作失败，请重试，系统地区已还原为 zh_CN。" && OperationResult.adding("", to: "a。") == "a。", "joined")
+    var notes = OperationResult.Notes()
+    notes.region = region
+    for reply in ["location_error:x。|country_error:y。", "location_error:x。", "nothing|country_error:y。", "location_error:x。|country_restored|country_refreshed"] {
+        let detail = OperationResult.summary(HelperResponseParser.parse(reply)!, notes: notes).status.detail
+        expect(!detail.contains("。，") && !detail.contains("。。") && detail.contains(region) && detail.hasSuffix("。"), "\(reply): \(detail)")
+    }
+    expect(HelperRun(status: 0, text: "") == .failed("未收到完整成功结果，请检查后重试。"), "empty answer")
+}
+
+test("An alert that is switched on but cannot work says so") {
+    let boot = Date(timeIntervalSince1970: 1_000_000)
+    func reason(_ changes: [String: Any], after: TimeInterval = 60) -> String? {
+        let last = LocationPoint(lat: 1, lon: 2, name: "x").toDictionary()
+            .merging(["action": "applied", "date": ISO8601DateFormatter().string(from: boot.addingTimeInterval(after))]) { $1 }
+            .merging(changes) { $1 }
+        return PostRestartCheck.pausedReason(lastOperation: last, bootTime: boot)
+    }
+    expect(reason(["serviceRefreshed": true]) == nil && reason([:], after: -60) == nil, "working")
+    expect(reason(["serviceRefreshed": true, "restoring": true])?.contains("已暂停") == true && reason(["locationLost": true])?.contains("已暂停") == true, "unknown state")
+    expect(reason([:])?.contains("重启") == true, "waits for the restart")
+    expect(reason(["action": "restored"]) == nil && PostRestartCheck.pausedReason(lastOperation: nil, bootTime: boot) == nil, "nothing to watch")
+}
+
+test("Place names split into a headline and region") {
+    let full = PlaceTitle("Denver · Colorado · United States")
+    expect(full.main == "Denver" && full.detail == "Colorado, United States", "three parts")
+    expect(PlaceTitle("丹佛 · 科罗拉多州 · 美国").detail == "科罗拉多州，美国", "Chinese separator")
+    expect(PlaceTitle("东京").main == "东京" && PlaceTitle("东京").detail == nil, "single part")
+    expect(PlaceTitle("").main == "" && PlaceTitle(" · ").detail == nil, "empty parts")
 }
 
 print("\(passed) UI logic tests passed.")

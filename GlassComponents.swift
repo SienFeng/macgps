@@ -10,6 +10,78 @@ final class PassThroughView: NSView {
     }
 }
 
+/// Text and status colors with at least 4.5:1 contrast on the panels (tertiary: hints only), in both appearances.
+extension NSColor {
+    private static func adaptive(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
+    }
+    private static func rgb(_ hex: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
+    }
+    static let panelBackground = adaptive(light: rgb(0xFAFAFB), dark: rgb(0x1F2023))
+    static let panelSecondary = adaptive(light: rgb(0x53555D), dark: rgb(0xB9BBC3))
+    static let panelTertiary = adaptive(light: rgb(0x656770), dark: rgb(0xA0A2AB))
+    static let successFill = rgb(0x1F8441)
+    static let panelGood = adaptive(light: rgb(0x1B7F3B), dark: rgb(0x4CD07D))
+    static let panelWarn = adaptive(light: rgb(0xA85400), dark: rgb(0xFFB04A))
+    static let panelBad = adaptive(light: rgb(0xC62828), dark: rgb(0xFF7B72))
+}
+
+/// Colored rounded tile with a white symbol, like the icons in System Settings.
+final class IconTileView: NSView {
+    private let gradient = CAGradientLayer()
+    private let color: NSColor
+
+    init(symbol: String, color: NSColor, size: CGFloat) {
+        self.color = color
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        gradient.frame = CGRect(x: 0, y: 0, width: size, height: size)
+        gradient.cornerRadius = size * 0.27
+        gradient.cornerCurve = .continuous
+        layer?.addSublayer(gradient)
+        let config = NSImage.SymbolConfiguration(pointSize: size * 0.5, weight: .semibold)
+        let image = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) ?? NSImage())
+        image.translatesAutoresizingMaskIntoConstraints = false
+        image.contentTintColor = .white
+        addSubview(image)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: size),
+            heightAnchor.constraint(equalToConstant: size),
+            image.centerXAnchor.constraint(equalTo: centerXAnchor),
+            image.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityElement(false)
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let base = color.usingColorSpace(.sRGB) ?? color
+            let light = base.blended(withFraction: 0.18, of: .white) ?? base
+            let deep = base.blended(withFraction: 0.12, of: .black) ?? base
+            // Layer y axis points up: the first color is the bottom one.
+            gradient.colors = [deep.cgColor, light.cgColor]
+        }
+    }
+}
+
+/// Keeps slim overlay scrollers even with a mouse attached, so the content width never jumps.
+final class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
 /// Top-left-origin container for NSScrollView documentViews so short content stays pinned to the top.
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
@@ -184,6 +256,7 @@ final class GlassSurfaceView: NSView {
     private let surfaceStyle: SurfaceStyle
     private let fallbackMaterial: NSVisualEffectView.Material
     private var fallbackVisualEffect: NSVisualEffectView?
+    private let tint = NSView()
 
     init(
         cornerRadius: CGFloat,
@@ -211,9 +284,12 @@ final class GlassSurfaceView: NSView {
             glass.translatesAutoresizingMaskIntoConstraints = false
             glass.cornerRadius = radius
             glass.style = (surfaceStyle == .clear) ? .clear : .regular
+            // Declared only in the macOS 27 SDK; build.sh sets this flag from the SDK version.
+            #if MACOS_27_SDK
             if #available(macOS 27.0, *) {
                 glass.effectIsInteractive = interactive
             }
+            #endif
             glass.contentView = contentContainer
             addSubview(glass)
             NSLayoutConstraint.activate([
@@ -240,17 +316,25 @@ final class GlassSurfaceView: NSView {
             effect.layer?.borderWidth = 0.75
             fallbackVisualEffect = effect
 
+            // Content sits beside the blur, not inside it: vibrancy would recolor text from the map underneath.
+            tint.translatesAutoresizingMaskIntoConstraints = false
+            tint.wantsLayer = true
+            effect.addSubview(tint)
             addSubview(effect)
-            effect.addSubview(contentContainer)
+            addSubview(contentContainer)
             NSLayoutConstraint.activate([
                 effect.leadingAnchor.constraint(equalTo: leadingAnchor),
                 effect.trailingAnchor.constraint(equalTo: trailingAnchor),
                 effect.topAnchor.constraint(equalTo: topAnchor),
                 effect.bottomAnchor.constraint(equalTo: bottomAnchor),
-                contentContainer.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                contentContainer.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                contentContainer.topAnchor.constraint(equalTo: effect.topAnchor),
-                contentContainer.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+                contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                tint.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+                tint.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                contentContainer.topAnchor.constraint(equalTo: topAnchor),
+                tint.topAnchor.constraint(equalTo: effect.topAnchor),
+                contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+                tint.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
             ])
             updateFallbackBorder()
         }
@@ -265,15 +349,16 @@ final class GlassSurfaceView: NSView {
         guard let effect = fallbackVisualEffect else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            effect.layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.white.withAlphaComponent(0.72)).cgColor
+            effect.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.22 : 0.75).cgColor
+            tint.layer?.backgroundColor = NSColor.panelBackground.withAlphaComponent(isDark ? 0.52 : 0.78).cgColor
         }
     }
 
     private static func fallbackShadow() -> NSShadow {
         let s = NSShadow()
-        s.shadowBlurRadius = 18
+        s.shadowBlurRadius = 22
         s.shadowOffset = NSSize(width: 0, height: -4)
-        s.shadowColor = NSColor.black.withAlphaComponent(0.16)
+        s.shadowColor = NSColor.black.withAlphaComponent(0.28)
         return s
     }
 }
@@ -325,7 +410,7 @@ final class TranslucentWellView: NSView {
     private let tintAlphaDark: CGFloat
     var isFocused: Bool = false { didSet { updateColors() } }
 
-    init(cornerRadius: CGFloat, lightAlpha: CGFloat = 0.06, darkAlpha: CGFloat = 0.11) {
+    init(cornerRadius: CGFloat, lightAlpha: CGFloat = 0.05, darkAlpha: CGFloat = 0.08) {
         self.tintAlphaLight = lightAlpha
         self.tintAlphaDark = darkAlpha
         super.init(frame: .zero)
@@ -355,7 +440,7 @@ final class TranslucentWellView: NSView {
                 layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.6).cgColor
             } else {
                 layer?.borderWidth = 0.5
-                layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.1) : NSColor.black.withAlphaComponent(0.06)).cgColor
+                layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.09) : NSColor.black.withAlphaComponent(0.05)).cgColor
             }
         }
     }
@@ -390,10 +475,33 @@ final class HairlineView: NSView {
     }
 }
 
+/// Base of the drawn buttons: they answer to the keyboard and to VoiceOver as well as to the mouse.
+class PressableControl: NSControl {
+    func press() {
+        if let action { sendAction(action, to: target) }
+    }
+
+    override var acceptsFirstResponder: Bool { isEnabled && NSApp.isFullKeyboardAccessEnabled }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() {
+        let radius = layer?.cornerRadius ?? 0
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.charactersIgnoringModifiers == " " { _ = accessibilityPerformPress() } else { super.keyDown(with: event) }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        press()
+        return true
+    }
+}
+
 /// Compact quick-jump favorite capsule pill displayed permanently inside the inspector panel.
-final class FavoriteChipButton: NSView {
+final class FavoriteChipButton: PressableControl {
     var onClick: (() -> Void)?
-    var isEnabled: Bool = true { didSet { alphaValue = isEnabled ? 1.0 : 0.45 } }
+    override func press() { onClick?() }
+    override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1.0 : 0.45 } }
     var isActive: Bool = false { didSet { updateBackground() } }
     private var isHovered = false { didSet { updateBackground() } }
     private var isPressed = false { didSet { updateBackground() } }
@@ -408,17 +516,20 @@ final class FavoriteChipButton: NSView {
         layer?.cornerRadius = 13
         layer?.cornerCurve = .continuous
         toolTip = title
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
 
-        let starCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
+        let starCfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .bold)
         let starImg = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?.withSymbolConfiguration(starCfg)
         starImg?.isTemplate = true
         let star = NSImageView(image: starImg ?? NSImage())
         star.translatesAutoresizingMaskIntoConstraints = false
-        star.contentTintColor = .systemOrange
+        star.contentTintColor = .systemYellow
         star.setContentHuggingPriority(.required, for: .horizontal)
 
         labelField.translatesAutoresizingMaskIntoConstraints = false
-        labelField.font = .systemFont(ofSize: 11.5, weight: .medium)
+        labelField.font = .systemFont(ofSize: 12, weight: .medium)
         labelField.textColor = .labelColor
         labelField.lineBreakMode = .byTruncatingTail
         labelField.maximumNumberOfLines = 1
@@ -496,6 +607,20 @@ final class InteractiveRowButton: NSView {
     private var isPressed = false { didSet { updateBackground() } }
     private let highlightAccent: Bool
 
+    override var acceptsFirstResponder: Bool { isEnabled && NSApp.isFullKeyboardAccessEnabled }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: layer?.cornerRadius ?? 0, yRadius: layer?.cornerRadius ?? 0).fill()
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.charactersIgnoringModifiers == " " { _ = accessibilityPerformPress() } else { super.keyDown(with: event) }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let onClick else { return false }
+        onClick()
+        return true
+    }
+
     init(cornerRadius: CGFloat = 10, highlightAccent: Bool = false) {
         self.highlightAccent = highlightAccent
         super.init(frame: .zero)
@@ -503,6 +628,8 @@ final class InteractiveRowButton: NSView {
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
         layer?.cornerCurve = .continuous
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -626,7 +753,7 @@ final class GlassIconButton: NSButton {
 }
 
 /// Apple Maps-style circular compass dial that rotates live with MKMapView.camera.heading.
-final class CompassDialButton: NSControl {
+final class CompassDialButton: PressableControl {
     var headingDegrees: Double = 0 {
         didSet {
             if abs(oldValue - headingDegrees) > 0.25 {
@@ -646,6 +773,8 @@ final class CompassDialButton: NSControl {
         setAccessibilityRole(.button)
         setAccessibilityLabel("指南针，点击恢复正北")
     }
+
+    override func drawFocusRingMask() { NSBezierPath(ovalIn: bounds).fill() }
 
     required init?(coder: NSCoder) { fatalError() }
 
@@ -671,9 +800,7 @@ final class CompassDialButton: NSControl {
         let wasPressed = pressed
         pressed = false
         guard isEnabled, wasPressed else { return }
-        if bounds.contains(convert(event.locationInWindow, from: nil)), let action {
-            sendAction(action, to: target)
-        }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { press() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -699,7 +826,7 @@ final class CompassDialButton: NSControl {
             let angle = CGFloat.pi / 2 - CGFloat(i) * (2 * .pi / 16)
             let isCardinal = (i % 4 == 0)
             let innerR = outerR - (isCardinal ? 3.2 : 2.1)
-            ctx.setStrokeColor((isCardinal ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor).cgColor)
+            ctx.setStrokeColor((isCardinal ? NSColor.panelSecondary : NSColor.tertiaryLabelColor).cgColor)
             ctx.setLineWidth(isCardinal ? 1.25 : 0.9)
             ctx.setLineCap(.round)
             ctx.move(to: CGPoint(x: cos(angle) * innerR, y: sin(angle) * innerR))
@@ -731,12 +858,11 @@ final class CompassDialButton: NSControl {
 
 /// Refined translucent pill action button tailored to sit cleanly inside Liquid Glass panels
 /// (matches Apple Maps macOS Tahoe sidebar pills without heavy blue-on-glass clutter).
-final class GlassPillButton: NSControl {
+final class GlassPillButton: PressableControl {
     enum Style {
         case primaryAccent
         case primarySuccess
         case secondary
-        case subtle
     }
 
     var pillStyle: Style {
@@ -801,7 +927,7 @@ final class GlassPillButton: NSControl {
         }
 
         titleField.translatesAutoresizingMaskIntoConstraints = false
-        titleField.font = .systemFont(ofSize: fontSize, weight: .medium)
+        titleField.font = .systemFont(ofSize: fontSize, weight: .semibold)
         titleField.lineBreakMode = .byTruncatingTail
         contentStack.addArrangedSubview(titleField)
 
@@ -841,9 +967,7 @@ final class GlassPillButton: NSControl {
         let wasPressed = pressed
         pressed = false
         guard isEnabled, wasPressed else { return }
-        if bounds.contains(convert(event.locationInWindow, from: nil)), let action {
-            sendAction(action, to: target)
-        }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { press() }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -855,25 +979,13 @@ final class GlassPillButton: NSControl {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             switch pillStyle {
-            case .primaryAccent:
-                let base = NSColor.controlAccentColor
+            case .primaryAccent, .primarySuccess:
+                let base = pillStyle == .primaryAccent ? NSColor.controlAccentColor : NSColor.successFill
                 let bg = pressed
                     ? base.blended(withFraction: 0.22, of: .black) ?? base
                     : (hovered ? base.blended(withFraction: 0.12, of: .white) ?? base : base)
-                layer?.backgroundColor = bg.withAlphaComponent(0.92).cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.26 : 0.35).cgColor
-                titleField.textColor = .white
-                iconView.contentTintColor = .white
-
-            case .primarySuccess:
-                let base = NSColor.systemGreen
-                let bg = pressed
-                    ? base.blended(withFraction: 0.22, of: .black) ?? base
-                    : (hovered ? base.blended(withFraction: 0.12, of: .white) ?? base : base)
-                layer?.backgroundColor = bg.withAlphaComponent(0.90).cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.26 : 0.35).cgColor
+                layer?.backgroundColor = bg.cgColor
+                layer?.borderWidth = 0
                 titleField.textColor = .white
                 iconView.contentTintColor = .white
 
@@ -882,55 +994,11 @@ final class GlassPillButton: NSControl {
                     ? (isDark ? 0.24 : 0.15)
                     : (hovered ? (isDark ? 0.19 : 0.11) : (isDark ? 0.13 : 0.075))
                 layer?.backgroundColor = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(alpha).cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.09)).cgColor
+                layer?.borderWidth = 0
                 titleField.textColor = .labelColor
                 iconView.contentTintColor = .labelColor
-
-            case .subtle:
-                let alpha: CGFloat = pressed
-                    ? (isDark ? 0.20 : 0.12)
-                    : (hovered ? (isDark ? 0.14 : 0.085) : (isDark ? 0.08 : 0.045))
-                layer?.backgroundColor = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(alpha).cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.07)).cgColor
-                let fg: NSColor = hovered ? .labelColor : .secondaryLabelColor
-                titleField.textColor = fg
-                iconView.contentTintColor = fg
             }
         }
-    }
-}
-
-/// Primary/Secondary/Restart pill button factory for inside Liquid Glass cards.
-enum GlassButtonFactory {
-    static func makeActionButton(title: String, primary: Bool, target: AnyObject?, action: Selector?) -> GlassPillButton {
-        GlassPillButton(
-            title: title,
-            style: primary ? .primaryAccent : .secondary,
-            height: 34,
-            fontSize: 13,
-            target: target,
-            action: action
-        )
-    }
-
-    static func makeRestartButton(target: AnyObject?, action: Selector?) -> GlassPillButton {
-        GlassPillButton(
-            title: "重启 Mac",
-            symbol: "arrow.clockwise",
-            style: .subtle,
-            height: 32,
-            fontSize: 12.5,
-            target: target,
-            action: action
-        )
-    }
-
-    static func styleRestartButton(_ button: GlassPillButton, applyButton: GlassPillButton, emphasized: Bool) {
-        button.title = emphasized ? "立即重启 Mac" : "重启 Mac"
-        button.pillStyle = emphasized ? .primarySuccess : .subtle
-        applyButton.pillStyle = emphasized ? .secondary : .primaryAccent
     }
 }
 
@@ -975,8 +1043,9 @@ final class AppearanceObservingView: NSView {
 }
 
 /// Floating Liquid Glass map-provider switcher capsule button (top-right, Apple Maps style).
-final class GlassProviderPickerButton: NSControl {
+final class GlassProviderPickerButton: PressableControl {
     var onClick: (() -> Void)?
+    override func press() { onClick?() }
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let chevronView = NSImageView()
@@ -1017,7 +1086,7 @@ final class GlassProviderPickerButton: NSControl {
         chevImg?.isTemplate = true
         chevronView.translatesAutoresizingMaskIntoConstraints = false
         chevronView.image = chevImg
-        chevronView.contentTintColor = .secondaryLabelColor
+        chevronView.contentTintColor = .panelSecondary
         chevronView.setContentHuggingPriority(.required, for: .horizontal)
 
         addSubview(iconView)
@@ -1120,7 +1189,7 @@ final class ProviderTileOverlay: MKTileOverlay {
         super.init(urlTemplate: nil)
         self.tileSize = CGSize(width: 256, height: 256)
         self.minimumZ = spec.minZoom
-        self.maximumZ = spec.maxZoom
+        self.maximumZ = max(spec.maxZoom, TileOverzoom.maximumZoom)
         self.canReplaceMapContent = true
     }
 
@@ -1130,7 +1199,19 @@ final class ProviderTileOverlay: MKTileOverlay {
     }
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        let tileURL = url(forTilePath: path)
+        loadTile(at: path, maxZoom: spec.maxZoom, fallbackLevels: spec.blackMeansMissing ? 5 : 0, result: result)
+    }
+
+    /// The map keeps an empty square for a tile that failed, so a short interruption is bridged here.
+    private static let retryDelays: [TimeInterval] = [1, 3]
+    private static let transientStatus: Set<Int> = [408, 425, 429, 500, 502, 503, 504]
+
+    /// Loads the tile from `maxZoom` or shallower; a missing tile is replaced by the enlarged level above it.
+    private func loadTile(
+        at path: MKTileOverlayPath, maxZoom: Int, fallbackLevels: Int, attempt: Int = 0, result: @escaping (Data?, Error?) -> Void
+    ) {
+        let source = TileOverzoom.source(x: path.x, y: path.y, z: path.z, maxZoom: maxZoom)
+        let tileURL = spec.resolvedURL(x: source.x, y: source.y, z: source.z, isDark: isDark) ?? URL(string: "about:blank")!
         guard let scheme = tileURL.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
             recordResult(success: false)
             result(nil, NSError(domain: "ProviderTileOverlay", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid tile URL"]))
@@ -1141,18 +1222,28 @@ final class ProviderTileOverlay: MKTileOverlay {
         request.setValue("image/png,image/jpeg,image/webp,image/*;q=0.8", forHTTPHeaderField: "Accept")
 
         let task = session.dataTask(with: request) { [weak self] data, response, error in
-            if let error {
-                let nsErr = error as NSError
-                if nsErr.code != NSURLErrorCancelled {
-                    self?.recordResult(success: false)
+            func retry() -> Bool {
+                guard self != nil, attempt < Self.retryDelays.count else { return false }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.retryDelays[attempt]) {
+                    guard let self else { return result(nil, URLError(.cancelled)) } // the map source was changed
+                    self.loadTile(at: path, maxZoom: maxZoom, fallbackLevels: fallbackLevels, attempt: attempt + 1, result: result)
                 }
-                result(nil, error)
+                return true
+            }
+            if let error {
+                let code = (error as NSError).code
+                guard code != NSURLErrorCancelled else { return result(nil, error) }
+                let again = retry()
+                // A short interruption is no reason for a warning, a server that does not answer at all is.
+                if !again || code == NSURLErrorTimedOut { self?.recordResult(success: false) }
+                if !again { result(nil, error) }
                 return
             }
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
                   let data, !data.isEmpty else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -2
+                if Self.transientStatus.contains(code), retry() { return }
                 if code != 404 {
                     self?.recordResult(success: false)
                 }
@@ -1164,8 +1255,17 @@ final class ProviderTileOverlay: MKTileOverlay {
                 result(nil, NSError(domain: "ProviderTileOverlay", code: -3, userInfo: [NSLocalizedDescriptionKey: "Non-image tile response"]))
                 return
             }
+            if fallbackLevels > 0, let self, source.z > self.spec.minZoom, TileOverzoom.isBlack(data) {
+                self.loadTile(at: path, maxZoom: source.z - 1, fallbackLevels: fallbackLevels - 1, result: result)
+                return
+            }
+            guard let tile = TileOverzoom.enlarge(data, source: source) else {
+                self?.recordResult(success: false)
+                result(nil, NSError(domain: "ProviderTileOverlay", code: -4, userInfo: [NSLocalizedDescriptionKey: "Undecodable tile image"]))
+                return
+            }
             self?.recordResult(success: true)
-            result(data, nil)
+            result(tile, nil)
         }
         task.resume()
     }

@@ -32,23 +32,33 @@ do {
         }
     }
     let backups = try DiskBackups()
-    let engine = LocationEngine(try SystemPreferences(), backups)
+    let preferences = try SystemPreferences()
+    let engine = LocationEngine(preferences, backups)
     let countryEngine = CountryCacheEngine(SystemCountryCacheStore(), backups)
 
+    let result: String
+    let target: Snapshot?
     if let (lat, lon) = coordinates {
-        print(try HelperCoordinator.runApply(
+        target = simulated(lat, lon)
+        result = try HelperCoordinator.runApply(
             lat: lat,
             lon: lon,
             countryDirective: directive,
             locationEngine: engine,
             countryEngine: countryEngine
-        ))
+        )
     } else {
-        print(try HelperCoordinator.runRestore(
+        result = try HelperCoordinator.runRestore(
             locationEngine: engine,
-            countryEngine: countryEngine
-        ))
+            countryEngine: countryEngine,
+            keepLocationBackup: true
+        )
+        target = try? backups.load("original.json")
     }
+    print(HelperCoordinator.refreshServices(
+        after: result, target: target,
+        country: SystemService.country, location: SystemLocationService(), preferences: preferences, backups: backups
+    ))
 } catch {
     fputs(error.localizedDescription + "\n", stderr)
     exit(1)

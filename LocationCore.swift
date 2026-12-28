@@ -26,7 +26,8 @@ func equivalent(_ a: Snapshot, _ b: Snapshot) -> Bool {
     for d in domains { for k in keys {
         let x = a[d]![k]!, y = b[d]![k]!
         if x == y { continue }
-        if let x, let y, x.kind == "float", y.kind == "float", let xv = Double(x.value), let yv = Double(y.value), xv == yv { continue }
+        // `defaults read` prints 16 digits and a number may need 17, so the last one is not a difference (0.1 mm).
+        if let x, let y, x.kind == "float", y.kind == "float", let xv = Double(x.value), let yv = Double(y.value), abs(xv - yv) <= 1e-9 { continue }
         return false
     } }
     return true
@@ -39,6 +40,14 @@ func simulated(_ lat: Double, _ lon: Double) -> Snapshot {
         result[d] = values
     }
     return result
+}
+/// `defaults -float` keeps only about seven digits, which moves a coordinate by up to 0.85 metres.
+/// The property list form keeps the full number and still reads back as a float.
+func preferenceArguments(_ value: Pref) throws -> [String] {
+    guard let flag = kindFlags[value.kind] else { throw AppError("系统配置数据类型不受支持。") }
+    guard value.kind == "float" else { return [flag, value.value] }
+    guard let number = Double(value.value), number.isFinite else { throw AppError("定位配置中的数字无效。") }
+    return ["<real>\(number)</real>"]
 }
 protocol Preferences {
     func snapshot() throws -> Snapshot
@@ -92,7 +101,7 @@ final class LocationEngine {
             let actual = try prefs.snapshot()
             for d in domains { for (k,v) in zip(keys,[lat,lon,10.0]) {
                 guard let p = actual[d]?[k] ?? nil, p.kind == "float", let n = Double(p.value),
-                      n.isFinite, abs(n-v) <= max(1e-6, abs(v)*1e-6) else {
+                      n.isFinite, abs(n-v) <= 1e-9 else {
                     throw AppError("写入后的坐标核验失败。")
                 }
             } }
@@ -105,7 +114,8 @@ final class LocationEngine {
         try files.remove("pending.json")
         return "applied"
     }
-    func restore() throws -> String {
+    /// `keepBackup` leaves the original in place until the running service is known to have accepted the restored values.
+    func restore(keepBackup: Bool = false) throws -> String {
         guard let original = try files.load("original.json") else {
             try clearOrphanedJournal()
             return "nothing"
@@ -113,7 +123,7 @@ final class LocationEngine {
         try verifiedReplace(original)
         // Keep the original available until both restoration and journal cleanup succeed.
         try files.remove("pending.json")
-        try files.remove("original.json")
+        if !keepBackup { try files.remove("original.json") }
         return "restored"
     }
 }
@@ -170,7 +180,7 @@ final class SystemPreferences: Preferences {
         var failures: [String] = []
         for d in domains { for k in keys {
             let result: (Int32,String)
-            if let value = data[d]![k]! { result = try pref(d,"write",k,[kindFlags[value.kind]!,value.value]) }
+            if let value = data[d]![k]! { result = try pref(d,"write",k,try preferenceArguments(value)) }
             else {
                 if try read(d,k) == nil { continue }
                 result = try pref(d,"delete",k)
@@ -178,6 +188,131 @@ final class SystemPreferences: Preferences {
             if result.0 != 0 { failures.append(d + "/" + k + ": " + result.1) }
         } }
         if !failures.isEmpty { throw AppError("部分配置写入失败。\n" + failures.joined(separator: "\n")) }
+    }
+}
+
+/// A system service that is started again by macOS after it ends.
+protocol ServiceControl {
+    func processIDs() throws -> Set<String>
+    func terminate(_ ids: Set<String>) throws
+}
+
+extension ServiceControl {
+    /// Ends the running processes and waits until they are gone. Not running at all is fine.
+    func stop(timeout: TimeInterval, wait: (TimeInterval) -> Void) throws {
+        let old = try processIDs()
+        guard !old.isEmpty else { return }
+        try terminate(old)
+        var waited: TimeInterval = 0
+        while try !processIDs().isDisjoint(with: old) {
+            guard waited < timeout else { throw AppError("系统服务没有退出") }
+            wait(0.25)
+            waited += 0.25
+        }
+    }
+}
+
+/// The location service keeps old settings in memory until it is started again.
+protocol LocationServiceControl: ServiceControl {
+    func reloadSettingsCache() throws
+    func announceChange() throws
+}
+
+/// Only processes running the expected system file under the expected account are ever stopped.
+struct SystemService: ServiceControl {
+    let path: String
+    let user: String
+
+    static let location = SystemService(path: "/usr/libexec/locationd", user: "_locationd")
+    static let country = SystemService(path: "/usr/libexec/countryd", user: "root")
+
+    static func executablePath(_ id: String) -> String? {
+        guard let pid = pid_t(id), pid > 1 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
+    }
+
+    func processIDs() throws -> Set<String> {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        let (status, output) = try command("/usr/bin/pgrep", ["-u", user, "-x", name])
+        guard status == 0 || status == 1 else { throw AppError("无法查询系统服务 \(name)") }
+        return Set(output.split(whereSeparator: \.isWhitespace).map(String.init))
+    }
+
+    func terminate(_ ids: Set<String>) throws {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        // Check all of them before the first one is stopped.
+        guard ids.allSatisfy({ Self.executablePath($0) == path }) else { throw AppError("\(name) 进程身份不符，没有重启它") }
+        for id in ids {
+            guard kill(pid_t(id)!, SIGTERM) == 0 || errno == ESRCH else { throw AppError("系统不允许刷新 \(name)") }
+        }
+    }
+}
+
+/// The order follows OldLocal (MIT, github.com/Oldleeo/OldLocal), which confirmed it on macOS 15.
+struct SystemLocationService: LocationServiceControl {
+    func processIDs() throws -> Set<String> { try SystemService.location.processIDs() }
+    func terminate(_ ids: Set<String>) throws { try SystemService.location.terminate(ids) }
+    /// Returns once the old process is gone, so nothing can still be answered from its memory.
+    func reloadSettingsCache() throws {
+        try SystemService(path: "/usr/sbin/cfprefsd", user: "root").stop(timeout: 5) { Thread.sleep(forTimeInterval: $0) }
+    }
+    func announceChange() throws {
+        let (status, _) = try command("/usr/bin/notifyutil", ["-p", "com.apple.locationd/Prefs"])
+        guard status == 0 else { throw AppError("定位服务已重新运行，但没有收到更改通知") }
+    }
+}
+
+/// Programs read the country file directly, so it counts as soon as it is written.
+/// Ending countryd only drops the value it still remembers; macOS starts it again when it is needed.
+enum CountryServiceRefresh {
+    static let refreshed = "country_refreshed"
+
+    static func run(
+        _ service: ServiceControl,
+        timeout: TimeInterval = 5,
+        wait: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> String {
+        do {
+            try service.stop(timeout: timeout, wait: wait)
+            return refreshed
+        } catch {
+            return "country_pending:" + HelperCoordinator.sanitizeInline(error.localizedDescription)
+        }
+    }
+}
+
+enum LocationServiceRefresh {
+    static let refreshed = "service_refreshed"
+
+    /// Makes settings that were already written take effect. A failure never undoes them: they still apply after a restart.
+    static func run(
+        _ service: LocationServiceControl,
+        preferences: Preferences,
+        timeout: TimeInterval = 15,
+        wait: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> String {
+        do {
+            let written = try preferences.snapshot()
+            let old = try service.processIDs()
+            guard !old.isEmpty else { throw AppError("定位服务没有运行") }
+            try service.reloadSettingsCache()
+            wait(0.5)
+            try service.terminate(old)
+            var waited: TimeInterval = 0
+            while true {
+                let current = try service.processIDs()
+                if !current.isEmpty, old.isDisjoint(with: current) { break }
+                guard waited < timeout else { throw AppError("没有等到定位服务重新运行") }
+                wait(0.25)
+                waited += 0.25
+            }
+            try service.announceChange()
+            guard equivalent(written, try preferences.snapshot()) else { throw AppError("刷新后的定位配置与写入的不一致") }
+            return refreshed
+        } catch {
+            return "service_pending:" + HelperCoordinator.sanitizeInline(error.localizedDescription)
+        }
     }
 }
 
@@ -236,7 +371,7 @@ final class DiskBackups: Backups {
     }
 }
 
-// MARK: - Country Code Cache (Beta: countryd / AutoNavi & Apple News helper)
+// MARK: - Country Code Cache (countryd / AutoNavi & Apple News helper)
 
 struct CountryCacheInspection: Equatable {
     let combined: [String]
@@ -261,6 +396,26 @@ enum CountryCodePatcher {
         return Int(digits)
     }
 
+    /// macOS 15 also keeps the observed countries as plain strings that no estimate has to reference.
+    private static let plainListKeys = [
+        "LocalCountryCodesWiFiAPs", "LocalCountryCodesLocation", "LocalCountryCodesNearbyCells", "LocalCountryCodesServingCell",
+    ]
+
+    private static func plainCodeIndices(root: [String: Any], objects: [Any], keys: [String]) -> [Int] {
+        func object(_ reference: Any?) -> Any? {
+            guard let i = extractUID(reference), i > 0, i < objects.count else { return nil }
+            return objects[i]
+        }
+        guard let top = object((root["$top"] as? [String: Any])?["root"]) as? [String: Any] else { return [] }
+        return keys.flatMap { key -> [Int] in
+            let entries = (object(top[key]) as? [String: Any])?["NS.objects"] as? [Any] ?? []
+            return entries.compactMap { entry in
+                guard let code = object(entry) as? String, isValidCountryCode(code) else { return nil }
+                return extractUID(entry)
+            }
+        }
+    }
+
     static func inspect(data: Data) -> CountryCacheInspection? {
         guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
               let root = obj as? [String: Any] else { return nil }
@@ -272,6 +427,8 @@ enum CountryCodePatcher {
                     targetIndices.insert(idx)
                 }
             }
+            targetIndices.formUnion(plainCodeIndices(root: root, objects: objects, keys: plainListKeys))
+            let plainWiFi = plainCodeIndices(root: root, objects: objects, keys: ["LocalCountryCodesWiFiAPs"]).compactMap { objects[$0] as? String }
             let topRootIdx = (root["$top"] as? [String: Any]).flatMap { extractUID($0["root"]) }
             let topDict = (topRootIdx.flatMap { ($0 >= 0 && $0 < objects.count) ? objects[$0] as? [String: Any] : nil }) ?? [:]
             func readList(_ key: String) -> [String] {
@@ -289,7 +446,7 @@ enum CountryCodePatcher {
             let allCodes = targetIndices.sorted().compactMap { objects[$0] as? String }
             return CountryCacheInspection(
                 combined: readList("CombinedEstimate"),
-                wifi: readList("LocalCountryEstimatesWiFiAPs"),
+                wifi: plainWiFi.isEmpty ? readList("LocalCountryEstimatesWiFiAPs") : plainWiFi,
                 geoIP: readList("LocalCountryEstimatesGeoIP"),
                 location: readList("LocalCountryEstimatesLocation"),
                 allCountryCodes: allCodes
@@ -334,6 +491,9 @@ enum CountryCodePatcher {
                         timestampIndices.insert(tsIdx)
                     }
                 }
+            }
+            if let plainRoot = root as? [String: Any] {
+                codeIndices.formUnion(plainCodeIndices(root: plainRoot, objects: objects as [AnyObject], keys: plainListKeys))
             }
             for idx in codeIndices.sorted() {
                 objects[idx] = target
@@ -635,26 +795,35 @@ final class CountryCacheEngine {
         }
         let existingBackup = try backups.loadRaw(Self.backupName)
         let patched: Data
-        if let existingBackup {
-            // Prefer patching the current on-disk schema (e.g. after macOS updates), falling back to backup if unreadable.
-            if let current = try? store.readBytes(),
-               let (p, _) = try? CountryCodePatcher.patch(data: current, to: code) {
-                patched = p
-            } else {
-                let (p, _) = try CountryCodePatcher.patch(data: existingBackup, to: code)
-                patched = p
+        if existingBackup != nil {
+            // Always patch the file as it is now. Writing the older backup instead could put a previous
+            // macOS version's format back and still look like a success.
+            do {
+                patched = try CountryCodePatcher.patch(data: try store.readBytes(), to: code).data
+            } catch {
+                throw AppError("现有国家码文件无法识别，可能是系统升级改变了格式。请先点「恢复定位」并重启 Mac，再重新应用。")
             }
         } else {
             if store.isLocked() {
                 throw AppError("检测到系统国家码缓存已被其他工具锁定（uchg），且没有本工具原始备份，已跳过修改。")
             }
             let current = try store.readBytes()
-            try backups.saveRaw(current, as: Self.backupName)
+            // Patch first: a backup without a change would let a later restore overwrite newer system data.
             let (p, _) = try CountryCodePatcher.patch(data: current, to: code)
+            try backups.saveRaw(current, as: Self.backupName)
             patched = p
         }
 
-        try store.writeBytes(patched, lock: true)
+        do {
+            try store.writeBytes(patched, lock: true)
+        } catch {
+            // Nothing was replaced: drop the new backup, or a later restore could overwrite newer system data.
+            // If the file did change (only locking failed), the backup is still needed.
+            if existingBackup == nil, let saved = try? backups.loadRaw(Self.backupName), let now = try? store.readBytes(), now == saved {
+                try? backups.removeRaw(Self.backupName)
+            }
+            throw error
+        }
         return "country_applied:\(code)"
     }
 
@@ -678,6 +847,48 @@ enum HelperCountryDirective: Equatable {
 }
 
 enum HelperCoordinator {
+    /// Adds what became of the running services. Each one is only touched when its own settings changed.
+    /// `target` is what the location settings have to be afterwards. It is not read back from the system here,
+    /// because older values may already have returned while the country service was refreshed.
+    static func refreshServices(
+        after result: String, target: Snapshot?,
+        country: ServiceControl, location: LocationServiceControl, preferences: Preferences,
+        backups: Backups? = nil,
+        wait: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> String {
+        var parts = [result]
+        // First, because the location service asks for the country when it starts.
+        if result.contains("|country_applied:") || result.hasSuffix("|country_restored") {
+            parts.append(CountryServiceRefresh.run(country, wait: wait))
+        }
+        guard result.hasPrefix("applied") || result.hasPrefix("restored") else { return parts.joined(separator: "|") }
+
+        func isKept() -> Bool {
+            guard let target, let current = try? preferences.snapshot() else { return false }
+            return equivalent(current, target)
+        }
+        var refresh = "", kept = false
+        // If the system puts older values back twice, a restart would not help either.
+        for _ in 0..<2 where !kept {
+            if let target, !isKept() { try? preferences.replace(target) }
+            refresh = LocationServiceRefresh.run(location, preferences: preferences, wait: wait)
+            kept = isKept()
+        }
+        let isRestore = result.hasPrefix("restored")
+        if kept {
+            // Until the service has accepted the restored values, "restore" must be able to run again.
+            // A copy that stays behind does no harm: it still holds the same original values.
+            if isRestore, refresh == LocationServiceRefresh.refreshed { try? backups?.remove("original.json") }
+        } else if isRestore {
+            parts[0] = "location_error:刷新后无法确认原来的定位设置已经恢复。原始备份已保留，请再点一次「恢复定位」。" + result.dropFirst("restored".count)
+            return parts.joined(separator: "|")
+        } else {
+            refresh = "service_lost"
+        }
+        parts.append(refresh)
+        return parts.joined(separator: "|")
+    }
+
     static func sanitizeInline(_ text: String) -> String {
         text.replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "|", with: " ")
@@ -715,12 +926,13 @@ enum HelperCoordinator {
     /// Runs location restore and countryd restore independently so a failure in one never traps the other locked.
     static func runRestore(
         locationEngine: LocationEngine,
-        countryEngine: CountryCacheEngine
+        countryEngine: CountryCacheEngine,
+        keepLocationBackup: Bool = false
     ) throws -> String {
         var locResult: String?
         var locError: String?
         do {
-            locResult = try locationEngine.restore()
+            locResult = try locationEngine.restore(keepBackup: keepLocationBackup)
         } catch {
             locError = sanitizeInline(error.localizedDescription)
         }
@@ -738,7 +950,7 @@ enum HelperCoordinator {
                 return "\(locResult)|country_error:\(ccError)"
             }
             if ccResult == "country_restored" {
-                return "\(locResult == "nothing" ? "restored" : locResult)|country_restored"
+                return "\(locResult)|country_restored"
             }
             return locResult
         }

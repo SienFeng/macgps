@@ -1,5 +1,7 @@
+import CoreGraphics
 import Darwin
 import Foundation
+import ImageIO
 
 struct LocationPoint: Equatable {
     var lat: Double
@@ -91,6 +93,20 @@ struct SavedPlace: Equatable {
     }
 }
 
+/// Splits "Denver · Colorado · United States" into a headline and the region below it.
+struct PlaceTitle: Equatable {
+    let main: String
+    let detail: String?
+
+    init(_ name: String) {
+        let parts = name.components(separatedBy: " · ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        main = parts.first ?? name
+        let separator = name.unicodeScalars.contains { (0x3040...0x9FFF).contains($0.value) } ? "，" : ", "
+        let rest = parts.dropFirst().joined(separator: separator)
+        detail = rest.isEmpty ? nil : rest
+    }
+}
+
 struct SearchResultItem: Equatable {
     let name: String
     let detail: String
@@ -179,6 +195,8 @@ struct TileOverlaySpec: Equatable {
     let minZoom: Int
     let maxZoom: Int
     let coordinateSystem: MapCoordinateSystem
+    /// The provider answers areas without imagery at a level with an all-black tile rather than an error.
+    var blackMeansMissing = false
 
     func resolvedURL(x: Int, y: Int, z: Int, isDark: Bool) -> URL? {
         let template = (isDark ? darkURLTemplate : nil) ?? urlTemplate
@@ -199,6 +217,69 @@ struct TileOverlaySpec: Equatable {
     }
 }
 
+/// Keeps a tile map visible past the provider's deepest level by enlarging part of the deepest available tile.
+enum TileOverzoom {
+    static let maximumZoom = 24
+
+    struct Source: Equatable {
+        let x: Int
+        let y: Int
+        let z: Int
+        /// The requested tile is cell (column, row) of a `divisions` × `divisions` grid on the source, from its top-left.
+        let divisions: Int
+        let column: Int
+        let row: Int
+    }
+
+    static func source(x: Int, y: Int, z: Int, maxZoom: Int) -> Source {
+        let levels = max(0, z - maxZoom)
+        let divisions = 1 << levels
+        return Source(x: x >> levels, y: y >> levels, z: z - levels, divisions: divisions,
+                      column: x & (divisions - 1), row: y & (divisions - 1))
+    }
+
+    static func isBlack(_ data: Data) -> Bool {
+        let side = 16
+        guard let decoder = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(decoder, 0, nil),
+              let context = CGContext(
+                data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let pixels = context.data?.bindMemory(to: UInt8.self, capacity: side * side * 4) else { return false }
+        return (0..<side * side).allSatisfy { i in (0..<3).allSatisfy { pixels[i * 4 + $0] <= 2 } }
+    }
+
+    static func enlarge(_ data: Data, source: Source) -> Data? {
+        guard source.divisions > 1 else { return data }
+        guard let decoder = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(decoder, 0, nil) else { return nil }
+        let cell = CGSize(width: CGFloat(image.width) / CGFloat(source.divisions),
+                          height: CGFloat(image.height) / CGFloat(source.divisions))
+        guard let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        // Draw the whole tile scaled up and shifted, so edges blend with neighbouring pixels. CGContext's origin is bottom-left.
+        let scale = CGFloat(source.divisions)
+        context.draw(image, in: CGRect(
+            x: -CGFloat(source.column) * cell.width * scale,
+            y: -CGFloat(source.divisions - 1 - source.row) * cell.height * scale,
+            width: CGFloat(image.width) * scale,
+            height: CGFloat(image.height) * scale
+        ))
+        guard let output = context.makeImage() else { return nil }
+        let encoded = NSMutableData()
+        guard let encoder = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(encoder, output, nil)
+        return CGImageDestinationFinalize(encoder) ? encoded as Data : nil
+    }
+}
+
 enum MapProviderKind: Equatable {
     case appleStandard
     case appleHybrid
@@ -211,8 +292,8 @@ enum MapProviderID: String, Equatable, CaseIterable {
     case amapStandard = "amap_standard"
     case amapSatellite = "amap_satellite"
     case osmStandard = "osm_standard"
-    case cartoVoyager = "carto_voyager"
     case googleStandard = "google_standard"
+    case googleSatellite = "google_satellite"
     case esriImagery = "esri_imagery"
     case custom = "custom"
 }
@@ -452,22 +533,6 @@ enum MapProviderCatalog {
             ))
         ),
         MapProvider(
-            id: .cartoVoyager,
-            name: "CARTO 现代地图",
-            shortName: "CARTO",
-            subtitle: "精致底图 · 跟随系统浅色/深色",
-            attribution: "© CARTO · © OpenStreetMap",
-            symbolName: "sparkles",
-            kind: .tileOverlay(TileOverlaySpec(
-                urlTemplate: "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png",
-                darkURLTemplate: "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-                subdomains: ["a", "b", "c", "d"],
-                minZoom: 0,
-                maxZoom: 19,
-                coordinateSystem: .wgs84
-            ))
-        ),
-        MapProvider(
             id: .googleStandard,
             name: "Google 地图",
             shortName: "Google 地图",
@@ -479,8 +544,26 @@ enum MapProviderCatalog {
                 darkURLTemplate: nil,
                 subdomains: ["0", "1", "2", "3"],
                 minZoom: 0,
-                maxZoom: 20,
+                maxZoom: 22,
                 coordinateSystem: .gcj02
+            ))
+        ),
+        MapProvider(
+            id: .googleSatellite,
+            name: "Google 地图（卫星）",
+            shortName: "Google 卫星",
+            subtitle: "全球高清卫星与路网标注 · 需可访问 Google",
+            attribution: "© Google",
+            symbolName: "globe.americas.fill",
+            kind: .tileOverlay(TileOverlaySpec(
+                // Without gl=cn, imagery in mainland China is WGS-84 while its labels are GCJ-02, so they do not line up.
+                urlTemplate: "https://mt{s}.google.com/vt/lyrs=y&hl=zh-CN&gl=cn&x={x}&y={y}&z={z}&scale=2",
+                darkURLTemplate: nil,
+                subdomains: ["0", "1", "2", "3"],
+                minZoom: 0,
+                maxZoom: 22,
+                coordinateSystem: .gcj02,
+                blackMeansMissing: true
             ))
         ),
         MapProvider(
@@ -502,7 +585,7 @@ enum MapProviderCatalog {
     ]
 
     static let builtInProviders: [MapProvider] = systemProviders + thirdPartyProviders
-    static let defaultProvider: MapProvider = thirdPartyProviders[0] // 高德地图（街道）
+    static let defaultProvider: MapProvider = thirdPartyProviders.first { $0.id == .googleSatellite }!
 
     static func customProvider(from config: CustomMapProviderConfig) -> MapProvider {
         MapProvider(
@@ -532,7 +615,7 @@ enum MapProviderCatalog {
 
     static func resolveStored(providerIDRaw: String?, customDict: [String: Any]?) -> (provider: MapProvider, customConfig: CustomMapProviderConfig?) {
         let custom = customDict.flatMap(CustomMapProviderConfig.fromDictionary)
-        let id = providerIDRaw.flatMap(MapProviderID.init(rawValue:)) ?? .amapStandard
+        let id = providerIDRaw.flatMap(MapProviderID.init(rawValue:)) ?? defaultProvider.id
         return (provider(for: id, customConfig: custom), custom)
     }
 }
@@ -664,18 +747,28 @@ enum ChinaCoordinateTransform {
     }
 
     /// Iterative inverse of wgs84ToGcj02 (sub-centimeter round-trip accuracy).
+    /// Which side of the border a point is on is decided after undoing the shift: the shift itself can carry a
+    /// point several hundred metres across it.
     static func gcj02ToWgs84(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
-        guard isInMainlandChina(lat: lat, lon: lon) else { return (lat, lon) }
+        // Near Shenzhen and Zhuhai both readings are possible; a point inside these regions is taken as it is.
+        if isInHongKong(lat: lat, lon: lon) || isInMacau(lat: lat, lon: lon) || isInTaiwan(lat: lat, lon: lon) { return (lat, lon) }
+        guard (17.9...53.7).contains(lat), (73.3...135.2).contains(lon) else { return (lat, lon) }
         var wLat = lat
         var wLon = lon
         for _ in 0..<8 {
-            let g = wgs84ToGcj02(lat: wLat, lon: wLon)
-            let dLat = g.lat - lat
-            let dLon = g.lon - lon
+            let d = delta(lat: wLat, lon: wLon)
+            let dLat = wLat + d.lat - lat
+            let dLon = wLon + d.lon - lon
             wLat -= dLat
             wLon -= dLon
             if abs(dLat) < 1e-10 && abs(dLon) < 1e-10 { break }
         }
+        // Rounding must not decide for a point exactly on the border line, so its immediate surroundings count too.
+        let step = 1e-7
+        let isShifted = isInMainlandChina(lat: lat, lon: lon) || [(0, 0), (step, step), (step, -step), (-step, step), (-step, -step)].contains {
+            isInMainlandChina(lat: wLat + $0.0, lon: wLon + $0.1)
+        }
+        guard isShifted else { return (lat, lon) }
         return (wLat, wLon)
     }
 
@@ -917,19 +1010,23 @@ enum MapShareLinkParser {
     }
 
     private static func makeAmapResult(gcjLat: Double, gcjLon: Double, name: String?) -> ShareLinkParseResult {
-        let converted = ChinaCoordinateTransform.isInMainlandChina(lat: gcjLat, lon: gcjLon)
-        let finalCoords: (lat: Double, lon: Double) = converted
-            ? ChinaCoordinateTransform.gcj02ToWgs84(lat: gcjLat, lon: gcjLon)
-            : (lat: gcjLat, lon: gcjLon)
         let title = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? String(name!.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
             : "高德分享位置"
-        let roundedLat = Double(String(format: "%.6f", finalCoords.lat)) ?? finalCoords.lat
-        let roundedLon = Double(String(format: "%.6f", finalCoords.lon)) ?? finalCoords.lon
+        return makeGCJ02Result(lat: gcjLat, lon: gcjLon, name: title, source: "高德地图")
+    }
+
+    /// Only places in mainland China are moved; everywhere else both systems are the same.
+    private static func makeGCJ02Result(lat: Double, lon: Double, name: String, source: String) -> ShareLinkParseResult {
+        let final = ChinaCoordinateTransform.gcj02ToWgs84(lat: lat, lon: lon)
         return .parsed(
-            point: LocationPoint(lat: roundedLat, lon: roundedLon, name: title),
-            convertedFromGCJ02: converted,
-            source: "高德地图"
+            point: LocationPoint(
+                lat: Double(String(format: "%.6f", final.lat)) ?? final.lat,
+                lon: Double(String(format: "%.6f", final.lon)) ?? final.lon,
+                name: name
+            ),
+            convertedFromGCJ02: final.lat != lat || final.lon != lon,
+            source: source
         )
     }
 
@@ -962,16 +1059,21 @@ enum MapShareLinkParser {
         let range = NSRange(location: 0, length: ns.length)
 
         var coords: (Double, Double)?
+        // In mainland China, Google's places and street map are in GCJ-02, the satellite pictures are not.
+        // A plain q= or ll= pair mostly comes from another app that sends a GPS reading, so it stays as it is.
+        var isGCJ02 = false
         if let m = googleBangRegex.firstMatch(in: str, range: range),
            let lat = Double(ns.substring(with: m.range(at: 1))),
            let lon = Double(ns.substring(with: m.range(at: 2))),
            LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
             coords = (lat, lon)
+            isGCJ02 = true
         } else if let m = atCoordRegex.firstMatch(in: str, range: range),
                   let lat = Double(ns.substring(with: m.range(at: 1))),
                   let lon = Double(ns.substring(with: m.range(at: 2))),
                   LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
             coords = (lat, lon)
+            isGCJ02 = !str.contains("!1e3") // satellite view
         } else if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                   let q = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "ll" })?.value {
             let parts = q.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -981,18 +1083,39 @@ enum MapShareLinkParser {
             }
         }
         guard let (lat, lon) = coords else { return nil }
-        let title = fallbackName ?? "Google 地图位置"
-        return .parsed(
-            point: LocationPoint(lat: lat, lon: lon, name: String(title.prefix(160))),
-            convertedFromGCJ02: false,
-            source: "Google 地图"
-        )
+        let title = String((fallbackName ?? "Google 地图位置").prefix(160)), source = "Google 地图"
+        if isGCJ02 { return makeGCJ02Result(lat: lat, lon: lon, name: title, source: source) }
+        return .parsed(point: LocationPoint(lat: lat, lon: lon, name: title), convertedFromGCJ02: false, source: source)
     }
 }
 
 enum LocationUILogic {
     static let privacyDisclosure = "地图与搜索由系统 Apple 地图提供；支持直接粘贴高德 / 苹果 / Google 分享链接。"
     static let invalidCoordinateError = "请输入有效坐标：纬度 −90～90，经度 −180～180。"
+
+    /// Saved places whose name contains the text, ignoring case, accents and character width.
+    static func matchingPlaces(_ places: [SavedPlace], query: String) -> [SavedPlace] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        return places.filter { nameMatches($0.name, query: text) }
+    }
+
+    static func nameMatches(_ name: String, query: String) -> Bool {
+        name.range(of: query.trimmingCharacters(in: .whitespacesAndNewlines), options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+    }
+
+    /// Like `nameMatches`, but "上海 外滩" also finds 外滩 when its address is in 上海.
+    static func resultMatches(name: String, detail: String, query: String) -> Bool {
+        if nameMatches(name, query: query) { return true }
+        // "上海外滩" written without a space: what is left after the name must be part of the address.
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        if !name.isEmpty, let found = query.range(of: name, options: options) {
+            let rest = query.replacingCharacters(in: found, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty, nameMatches(detail, query: rest) { return true }
+        }
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return words.contains { nameMatches(name, query: $0) } && words.allSatisfy { nameMatches(name + " " + detail, query: $0) }
+    }
 
     static func disclosureText(mapProvider: MapProvider, searchEngine: MapSearchEngine) -> String {
         if !mapProvider.usesTileOverlay && searchEngine == .appleMaps {
@@ -1089,9 +1212,23 @@ enum LocationUILogic {
         let action = last["action"] as? String
         let lat = (last["lat"] as? NSNumber)?.doubleValue
         let lon = (last["lon"] as? NSNumber)?.doubleValue
+        if last["locationLost"] as? Bool == true {
+            return StatusMessage(title: "上次应用没有生效", detail: "系统改回了别的定位设置。请先点「恢复定位」，再重新应用。", tone: .error)
+        }
+        if last["restoring"] as? Bool == true {
+            return StatusMessage(title: "上次恢复没有完成", detail: "不能确认定位是否已经恢复，请再点一次「恢复定位」。", tone: .error)
+        }
+        if last["countryForeignLock"] as? Bool == true, let failure = last["countryFailure"] as? String {
+            return StatusMessage(title: action == "restored" ? "上次操作：已恢复定位" : "上次操作：已应用位置", detail: failure, tone: .neutral)
+        }
+        if let failure = last["countryFailure"] as? String {
+            let restoring = last["countryRestoreFailed"] as? Bool == true
+            return StatusMessage(title: restoring ? "国家码还没有还原" : "国家码没有同步成功",
+                                 detail: "\(failure)可点「\(restoring ? "恢复定位" : "应用位置")」重试。", tone: .error)
+        }
         if action == "applied", let lat, let lon,
            abs(lat - selection.lat) < 1e-6 && abs(lon - selection.lon) < 1e-6 {
-            return StatusMessage(title: "上次操作：已应用此位置", detail: "重启后请在地图中验证实际定位。", tone: .neutral)
+            return StatusMessage(title: "上次操作：已应用此位置", detail: "可在苹果「地图」中核对实际定位。", tone: .neutral)
         }
         if action == "restored" {
             return StatusMessage(title: "上次操作：已恢复定位", detail: "当前选点尚未应用。", tone: .neutral)
@@ -1192,6 +1329,14 @@ enum LocationUILogic {
 
     static func removePlace(in places: [SavedPlace], id: String) -> [SavedPlace] {
         places.filter { $0.id != id }
+    }
+
+    /// Puts a deleted place back where it was, unless the same place was saved again meanwhile.
+    static func restorePlace(_ place: SavedPlace, at index: Int, in places: [SavedPlace]) -> [SavedPlace] {
+        guard !places.contains(where: { $0.id == place.id || $0.matchesCoordinate(place.point) }) else { return places }
+        var next = places
+        next.insert(place, at: min(max(index, 0), next.count))
+        return sortSavedPlaces(next)
     }
 
     private static func pruneSavedPlaces(_ places: [SavedPlace], recentLimit: Int) -> [SavedPlace] {
@@ -1308,11 +1453,13 @@ enum CoordinateCountryResolver {
     static func resolve(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
         let pref = CountryCodePreset.normalizedPreference(preference)
         if pref != CountryCodePreset.autoCode { return pref }
-        if let iso = geocodedISO?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-           iso.count == 2, iso.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) {
-            return iso
-        }
-        return fallbackCountryCode(lat: lat, lon: lon)
+        return confirmedISO(geocodedISO) ?? fallbackCountryCode(lat: lat, lon: lon)
+    }
+
+    private static func confirmedISO(_ geocodedISO: String?) -> String? {
+        guard let iso = geocodedISO?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              iso.count == 2, iso.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else { return nil }
+        return iso
     }
 
     enum SyncTargetDecision: Equatable {
@@ -1333,11 +1480,164 @@ enum CoordinateCountryResolver {
         return .sync(resolved)
     }
 
+    /// The country the point lies in when it contradicts a manually chosen target.
+    static func manualConflict(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
+        let pref = CountryCodePreset.normalizedPreference(preference)
+        guard pref != CountryCodePreset.autoCode,
+              let actual = resolve(preference: CountryCodePreset.autoCode, geocodedISO: geocodedISO, lat: lat, lon: lon),
+              actual != pref else { return nil }
+        return actual
+    }
+
+    /// The offline fallback uses rough boxes that cross borders, except for China, Hong Kong, Macau and Taiwan.
+    static func isUnconfirmedGuess(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> Bool {
+        guard CountryCodePreset.normalizedPreference(preference) == CountryCodePreset.autoCode,
+              confirmedISO(geocodedISO) == nil,
+              let guess = fallbackCountryCode(lat: lat, lon: lon) else { return false }
+        return !["CN", "HK", "MO", "TW"].contains(guess)
+    }
+
     static func effectiveSyncTarget(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
         if case .sync(let cc) = evaluateSyncTarget(preference: preference, geocodedISO: geocodedISO, lat: lat, lon: lon) {
             return cc
         }
         return nil
+    }
+}
+
+struct GeoCacheCleanup {
+    var removed = 0
+    var failed = 0
+    var closedMaps = false
+    var serviceRefreshed = true
+
+    /// Appended to status texts, so it starts with a comma.
+    var note: String {
+        var text = removed > 0 ? "，已清理 \(removed) 项地图缓存" : ""
+        if failed > 0 { text += "，另有 \(failed) 项地图缓存未能清理" }
+        if !serviceRefreshed { text += "，地图后台服务未能刷新（重启 Mac 后会更新）" }
+        return text
+    }
+}
+
+enum TimeZoneAdvice {
+    /// Compares the clocks now and half a year later, so zones that only differ in summer are caught.
+    static func reminder(system: TimeZone, targetID: String?, now: Date, automatic: Bool) -> String? {
+        guard let targetID, let target = TimeZone(identifier: targetID) else { return nil }
+        let same = [now, now.addingTimeInterval(182 * 86_400)].allSatisfy {
+            system.secondsFromGMT(for: $0) == target.secondsFromGMT(for: $0)
+        }
+        guard !same else { return nil }
+        let mismatch = "系统为 \(system.identifier)，目标位置为 \(target.identifier)。"
+        return automatic
+            ? "时区暂不一致：\(mismatch)你已开启自动时区，定位生效后系统应会自行更新。"
+            : "⚠ 时区不一致：\(mismatch)App 不会修改时区，请在「系统设置 → 通用 → 日期与时间」中调整。"
+    }
+
+    /// The switch "使用你的当前位置自动设定时区"; anyone may read this file.
+    static func isAutomatic(settings data: Data?) -> Bool {
+        guard let data, let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { return false }
+        return plist["Active"] as? Bool == true
+    }
+}
+
+enum RegionRestorePolicy {
+    /// The region setting was changed together with the country code, so it is undone together with it.
+    static func shouldRestoreRegion(action: String, baseAction: String, countryRestoreRequested: Bool, country: CountrySyncOutcome) -> Bool {
+        if action == "restore" { return true }
+        guard baseAction == "applied", countryRestoreRequested else { return false }
+        if case .error = country { return false }
+        return true
+    }
+}
+
+/// Checks, after the restart that activates it, whether the last applied location is still in place.
+enum PostRestartCheck {
+    struct Operation: Equatable {
+        let date: Date
+        let point: LocationPoint
+        let countryCode: String?
+        var countryFailure: String? = nil
+        let stamp: String
+    }
+
+    static func appliedBeforeRestart(lastOperation: [String: Any]?, bootTime: Date) -> Operation? {
+        guard let operation = activeOperation(lastOperation: lastOperation, bootTime: bootTime),
+              operation.date < bootTime else { return nil }
+        return operation
+    }
+
+    /// The applied location that the system should be returning right now: refreshed at once, or restarted since.
+    static func activeOperation(lastOperation: [String: Any]?, bootTime: Date) -> Operation? {
+        guard let last = lastOperation, last["action"] as? String == "applied",
+              // An unfinished restore may already have brought the real location back.
+              last["locationLost"] == nil, last["restoring"] == nil,
+              let point = LocationPoint.fromDictionary(last),
+              let stamp = last["date"] as? String,
+              let date = ISO8601DateFormatter().date(from: stamp),
+              date < bootTime || last["serviceRefreshed"] as? Bool == true else { return nil }
+        return Operation(date: date, point: point, countryCode: last["countryCode"] as? String,
+                         countryFailure: last["countryFailure"] as? String, stamp: stamp)
+    }
+
+    /// Why nothing is checked although a location was applied. An alert that is only switched on would look like protection.
+    static func pausedReason(lastOperation: [String: Any]?, bootTime: Date) -> String? {
+        guard let last = lastOperation, activeOperation(lastOperation: last, bootTime: bootTime) == nil else { return nil }
+        if last["restoring"] != nil || last["locationLost"] != nil { return "偏离提醒已暂停，重新应用成功后才会继续。" }
+        return last["action"] as? String == "applied" ? "偏离提醒会在重启 Mac 后开始工作。" : nil
+    }
+
+    /// `mapsUseChina` is what Apple Maps itself concluded. The locked file only shows what this app wrote into it.
+    static func countryProblem(expected: String?, present: Bool, locked: Bool, combined: [String], wifi: [String], mapsUseChina: Bool = false) -> String? {
+        guard let expected else { return nil }
+        guard present else { return "系统国家码文件已不存在，\(expected) 不再生效。" }
+        let others = Set(combined + wifi).subtracting([expected]).sorted()
+        if !others.isEmpty { return "系统国家码中出现了 \(others.joined(separator: "、"))，不再是 \(expected)。" }
+        if combined.isEmpty { return "无法读取系统国家码，不能确认 \(expected) 是否仍然有效。" }
+        guard locked else { return "系统国家码仍是 \(expected)，但文件已被解锁，可能会被附近 Wi-Fi 改掉。" }
+        return mapsUseChina && expected != "CN" ? "国家码文件仍锁定为 \(expected)，但苹果地图仍按中国大陆工作，说明系统没有完全采用它。" : nil
+    }
+
+    static func distance(_ point: LocationPoint, lat: Double, lon: Double) -> Double {
+        let radians = Double.pi / 180
+        let a = pow(sin((lat - point.lat) * radians / 2), 2)
+            + cos(point.lat * radians) * cos(lat * radians) * pow(sin((lon - point.lon) * radians / 2), 2)
+        return 2 * 6_371_000 * asin(min(1, sqrt(a)))
+    }
+
+    static func isNear(_ point: LocationPoint, lat: Double, lon: Double) -> Bool {
+        distance(point, lat: lat, lon: lon) <= 100
+    }
+}
+
+/// What a series of location checks has shown. Only changes are worth interrupting the user for.
+enum DriftState: Equatable {
+    case matching
+    case drifted
+    case unreadable(Int)
+
+    static func next(after previous: DriftState, isNear: Bool?) -> DriftState {
+        guard let isNear else {
+            // An alarm stays until a reading clears it.
+            if previous == .drifted { return .drifted }
+            if case .unreadable(let count) = previous { return .unreadable(count + 1) }
+            return .unreadable(1)
+        }
+        return isNear ? .matching : .drifted
+    }
+
+    static func notice(from previous: DriftState, to next: DriftState, place: String) -> StatusMessage? {
+        guard previous != next else { return nil }
+        switch next {
+        case .drifted:
+            return StatusMessage(title: "系统定位已偏离", detail: "系统现在返回的位置不在「\(place)」附近，可能正在暴露真实位置。请重新应用，或先关闭定位服务。", tone: .error)
+        case .unreadable(2):
+            return StatusMessage(title: "偏离提醒暂时无法工作", detail: "连续两次没有读到系统位置，不能确认是否偏离。请检查本 App 的定位权限和定位服务是否开启。", tone: .error)
+        case .matching where previous == .drifted:
+            return StatusMessage(title: "系统定位已回到所选位置", detail: "系统现在返回的位置就在「\(place)」附近。", tone: .success)
+        default:
+            return nil
+        }
     }
 }
 
@@ -1349,12 +1649,24 @@ enum CountrySyncOutcome: Equatable {
     case error(String)
 }
 
+/// Whether the running location service already uses the new settings.
+enum LocationServiceOutcome: Equatable {
+    case unchanged
+    case refreshed
+    case pending(String)
+    case lost // the system put older settings back
+}
+
 struct ParsedHelperOutcome: Equatable {
     let baseAction: String // "applied", "restored", "nothing", "location_error"
     let locationError: String?
     let country: CountrySyncOutcome
+    let service: LocationServiceOutcome
+    let countryService: LocationServiceOutcome
 
-    init(baseAction: String, locationError: String? = nil, country: CountrySyncOutcome) {
+    init(baseAction: String, locationError: String? = nil, country: CountrySyncOutcome, service: LocationServiceOutcome = .unchanged, countryService: LocationServiceOutcome = .unchanged) {
+        self.countryService = countryService
+        self.service = service
         self.baseAction = baseAction
         self.locationError = locationError
         self.country = country
@@ -1365,7 +1677,27 @@ enum HelperResponseParser {
     static func parse(_ raw: String) -> ParsedHelperOutcome? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        // The helper never puts "|" inside a message.
+        var parts = trimmed.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        func takeService(_ name: String) -> LocationServiceOutcome {
+            guard parts.count > 1, let last = parts.last else { return .unchanged }
+            if last == "\(name)_refreshed" {
+                parts.removeLast()
+                return .refreshed
+            }
+            if last == "\(name)_lost" {
+                parts.removeLast()
+                return .lost
+            }
+            if last.hasPrefix("\(name)_pending:") {
+                parts.removeLast()
+                return .pending(String(last.dropFirst("\(name)_pending:".count)))
+            }
+            return .unchanged
+        }
+        let service = takeService("service")
+        let countryService = takeService("country")
+        guard parts.count <= 2 else { return nil }
         let first = parts[0]
 
         let base: String
@@ -1381,24 +1713,254 @@ enum HelperResponseParser {
         }
 
         guard parts.count == 2 else {
-            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .none)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .none, service: service, countryService: countryService)
         }
         let suffix = parts[1]
         if suffix.hasPrefix("country_applied:") {
             let code = String(suffix.dropFirst("country_applied:".count))
-            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .applied(code))
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .applied(code), service: service, countryService: countryService)
         }
         if suffix == "country_restored" {
-            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .restored)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .restored, service: service, countryService: countryService)
         }
         if suffix == "country_skipped_missing" {
-            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .skippedMissing)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .skippedMissing, service: service, countryService: countryService)
         }
         if suffix.hasPrefix("country_error:") {
             let err = String(suffix.dropFirst("country_error:".count))
-            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .error(err))
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .error(err), service: service, countryService: countryService)
         }
         return nil
+    }
+}
+
+/// How one run of the helper ended.
+enum HelperRun: Equatable {
+    case notStarted(String?) // nothing ran as root; there is no message when the user cancelled
+    case failed(String)      // no result: the helper may have stopped partway
+    case finished(ParsedHelperOutcome)
+
+    init(status: Int32, text: String) {
+        let message = LocationUILogic.cleanPrivilegedError(text)
+        if status == 0, let outcome = HelperResponseParser.parse(text) {
+            self = .finished(outcome)
+        } else if status == 0 {
+            self = .failed("未收到完整成功结果，请检查后重试。" + (message.isEmpty ? "" : "\n" + message))
+        } else if text.contains("(-128)") {
+            self = .notStarted(nil)
+        } else if ["(-60005)", "(-60006)", "(-60007)"].contains(where: text.contains) {
+            self = .notStarted(message) // errAuthorizationDenied and its neighbours, such as a wrong password
+        } else {
+            self = .failed(message.isEmpty ? "操作失败，请重试。" : message)
+        }
+    }
+}
+
+/// What the panel says after the helper finished, and whether a restart is still needed.
+enum OperationResult {
+    /// Adds a note such as "，系统地区已还原为 …" to a message that may already end with "。".
+    static func adding(_ note: String, to message: String) -> String {
+        guard !note.isEmpty else { return message }
+        var text = message
+        while text.hasSuffix("。") || text.hasSuffix("\n") { text.removeLast() }
+        return text + note + "。"
+    }
+
+    struct Notes {
+        var region = ""        // system region switched or put back
+        var regionChanged = false
+        var cache = ""
+        var locked = ""        // a lock this app has no backup for
+    }
+
+    static func summary(_ outcome: ParsedHelperOutcome, notes: Notes) -> (status: StatusMessage, needsRestart: Bool) {
+        let live = outcome.service == .refreshed
+        let place: String
+        switch outcome.service {
+        case .refreshed: place = "定位服务已刷新，可打开苹果「地图」核对"
+        case .pending(let reason): place = "定位服务没有自动刷新（\(reason)），定位要重启 Mac 后才生效"
+        case .unchanged, .lost: place = "定位要重启 Mac 后才生效"
+        }
+        let countryLive = outcome.countryService == .refreshed
+        let countryWhen: String
+        switch outcome.countryService {
+        case .refreshed: countryWhen = "国家码已生效，已打开的 App 重新打开后会读到新值" + (notes.regionChanged ? "；系统地区要重启 Mac 后才完全生效" : "")
+        case .pending(let reason): countryWhen = "国家码服务没有自动刷新（\(reason)），重启 Mac 后完全生效"
+        case .unchanged, .lost: countryWhen = "重启 Mac 后生效"
+        }
+        let countryRestart = !countryLive || notes.regionChanged
+        let countryWaits = countryLive ? "系统地区待重启" : "国家码待重启"
+        let extra = notes.region + notes.cache + notes.locked
+        func result(_ title: String, _ detail: String, _ tone: StatusTone, restart: Bool) -> (status: StatusMessage, needsRestart: Bool) {
+            (StatusMessage(title: title, detail: detail, tone: tone), restart)
+        }
+
+        switch outcome.baseAction {
+        case "location_error":
+            let error = outcome.locationError ?? "定位恢复失败"
+            switch outcome.country {
+            case .restored:
+                return result("定位恢复失败", "\(error)\n国家码已解锁并还原\(extra)。\(countryWhen)。", .error, restart: countryRestart)
+            case .error(let message):
+                return result("定位恢复失败", adding(notes.region, to: "\(error)\n国家码也没有还原：\(message)"), .error, restart: notes.regionChanged)
+            default:
+                return result("定位恢复失败", adding(extra, to: error), .error, restart: notes.regionChanged)
+            }
+        case "nothing":
+            switch outcome.country {
+            case .restored:
+                return result(countryRestart ? "国家码已还原 · 请重启" : "国家码已还原", "没有发现定位备份，定位没有改动。国家码已解锁并还原\(extra)。\(countryWhen)。", .success, restart: countryRestart)
+            case .error(let message):
+                return result("国家码恢复失败", adding(notes.region, to: "没有发现定位备份，国家码也没有还原：\(message)"), .error, restart: notes.regionChanged)
+            default:
+                return notes.regionChanged
+                    ? result("系统地区已还原 · 请重启", "没有发现定位备份，定位没有改动\(extra)。重启 Mac 后生效。", .success, restart: true)
+                    : result("没有可恢复的备份", "没有发现本 App 的定位备份，此次没有修改定位\(extra)。", .neutral, restart: false)
+            }
+        default:
+            break
+        }
+
+        let applied = outcome.baseAction == "applied"
+        let done = applied ? "定位已更新" : "定位已恢复"
+        if outcome.service == .lost {
+            var detail = "写入后系统又改回了别的定位设置，重启也不会生效，请不要当作已受保护。请先点「恢复定位」，再重新应用。"
+            switch outcome.country {
+            case .applied(let code): detail += "国家码已锁定为 \(code)。\(countryWhen)。"
+            case .restored: detail += "国家码已解锁并还原。\(countryWhen)。"
+            case .error(let message): detail += "国家码也没有处理成功：\(message)"
+            case .none, .skippedMissing: break
+            }
+            let countryWaiting = outcome.country == .restored || { if case .applied = outcome.country { return true } else { return false } }()
+            return result("定位没有生效", detail + extra, .error, restart: notes.regionChanged || (countryWaiting && !countryLive))
+        }
+        switch outcome.country {
+        case .applied(let code):
+            return result(!live ? "定位与国家码已写入 · 请重启" : countryRestart ? "\(done) · \(countryWaits)" : "定位与国家码已更新",
+                          "\(place)。国家码已锁定为 \(code)\(extra)。\(countryWhen)。", .success, restart: !live || countryRestart)
+        case .restored:
+            return result(!live ? "\(applied ? "定位已写入" : "定位已恢复") · 国家码已还原 · 请重启" : countryRestart ? "\(done) · \(countryWaits)" : "\(done) · 国家码已还原",
+                          "\(place)。国家码已解锁并还原\(extra)。\(countryWhen)。", .success, restart: !live || countryRestart)
+        case .error(let message):
+            return result("\(live ? done : applied ? "定位已写入" : "定位已恢复") · 国家码处理失败",
+                          "\(place)\(extra)。国家码没有处理成功：\(message)", .error, restart: !live || notes.regionChanged)
+        case .skippedMissing, .none:
+            let skipped = outcome.country == .skippedMissing ? "。系统还没有国家码文件，已跳过国家码" : ""
+            let restart = !live || notes.regionChanged
+            let title = live ? (notes.regionChanged ? "\(done) · 系统地区待重启" : done) : applied ? "定位已写入 · 请重启" : "定位已恢复 · 请重启"
+            return result(title, "\(place)\(skipped)\(extra)。", .success, restart: restart)
+        }
+    }
+
+    enum CountryRequest: Equatable {
+        case apply(String)
+        case keep
+        case restore
+    }
+
+    private static let countryKeys = ["countryCode", "countryFailure", "countryRestoreFailed", "countryForeignLock"]
+
+    /// The record while the helper runs. Even a forced quit in the middle of a restore must not leave one that looks
+    /// like an applied location, because the place that is then read could be the real one.
+    static func started(_ action: String, previous: [String: Any]?) -> [String: Any]? {
+        guard action == "restore" else { return previous }
+        return (previous ?? ["action": "restored"]).merging(["restoring": true]) { $1 }
+    }
+
+    /// The record after a run without a result. `previous` is the one from before the run, which may itself be unfinished.
+    static func stopped(_ run: HelperRun, action: String, previous: [String: Any]?) -> [String: Any]? {
+        guard case .failed(let message) = run else { return previous }
+        var record = started(action, previous: previous)
+        if action == "restore", message.contains("国家码恢复失败") {
+            record?["countryFailure"] = "上次还原国家码失败。"
+            record?["countryRestoreFailed"] = true
+        }
+        return record
+    }
+
+    /// The record that later launches use to check whether location and country code are what the user was told.
+    static func record(
+        _ outcome: ParsedHelperOutcome, request: CountryRequest, lockedWithoutBackup: Bool, previous: [String: Any]?
+    ) -> [String: Any]? {
+        var record: [String: Any]
+        if outcome.baseAction == "location_error" {
+            // Nobody can tell where the system is now: the place stays on record, as an unfinished restore.
+            record = started("restore", previous: previous) ?? [:]
+        } else {
+            record = ["action": outcome.baseAction == "applied" ? "applied" : "restored"]
+        }
+        if outcome.service == .refreshed { record["serviceRefreshed"] = true }
+        if outcome.service == .lost { record["locationLost"] = true }
+        func restoreFailed(_ message: String) {
+            record["countryFailure"] = message
+            record["countryRestoreFailed"] = true
+        }
+        switch request {
+        case .apply(let wanted):
+            switch outcome.country {
+            case .applied(let code): record["countryCode"] = code
+            case .error(let message):
+                record["countryFailure"] = "上次同步到 \(wanted) 失败：\(message)"
+                // Trying again cannot work before the other tool removes its lock.
+                if message.contains("已被其他工具锁定") { record["countryForeignLock"] = true }
+            default: record["countryFailure"] = "上次没有同步到 \(wanted)：系统当时还没有国家码文件。"
+            }
+        case .keep:
+            // An earlier lock stays in place, and so does one that could not be removed.
+            for key in countryKeys { record[key] = previous?[key] }
+        case .restore:
+            if outcome.country == .restored { countryKeys.forEach { record[$0] = nil } }
+            else if case .error(let message) = outcome.country { restoreFailed("上次还原国家码失败：\(message)") }
+            else if lockedWithoutBackup {
+                restoreFailed("国家码文件仍被锁定，但没有本 App 的备份，因此没有还原。请用当初锁定它的工具解锁。")
+                record["countryForeignLock"] = true
+            }
+        }
+        // Nothing happened to the location, so only a country problem is worth remembering.
+        if outcome.baseAction == "nothing", record["countryFailure"] == nil { return nil }
+        return record
+    }
+}
+
+/// What still waits for a restart. Kept between launches, because a later change may only finish part of it.
+enum PendingRestart: String, CaseIterable {
+    case location, country, region
+
+    var label: String {
+        switch self {
+        case .location: return "定位"
+        case .country: return "国家码"
+        case .region: return "系统地区"
+        }
+    }
+
+    static func update(_ previous: Set<PendingRestart>, after outcome: ParsedHelperOutcome, regionChanged: Bool) -> Set<PendingRestart> {
+        var next = previous
+        if ["applied", "restored"].contains(outcome.baseAction) {
+            if outcome.service == .refreshed || outcome.service == .lost { next.remove(.location) } else { next.insert(.location) }
+        }
+        switch outcome.country {
+        case .applied, .restored:
+            if outcome.countryService == .refreshed { next.remove(.country) } else { next.insert(.country) }
+        default:
+            break
+        }
+        if regionChanged { next.insert(.region) }
+        return next
+    }
+
+    static func stored(_ items: Set<PendingRestart>, date: Date) -> [String: Any] {
+        ["items": items.map(\.rawValue).sorted(), "date": date]
+    }
+
+    static func load(_ stored: [String: Any]?, bootTime: Date) -> Set<PendingRestart> {
+        guard let date = stored?["date"] as? Date, date > bootTime else { return [] }
+        return Set((stored?["items"] as? [String] ?? []).compactMap(PendingRestart.init))
+    }
+
+    /// Mentions what an earlier change left behind when this one needs no restart itself.
+    static func note(_ items: Set<PendingRestart>) -> String {
+        items.isEmpty ? "" : "\n之前更改的\(allCases.filter(items.contains).map(\.label).joined(separator: "和"))仍需重启 Mac 才完全生效。"
     }
 }
 
@@ -1688,16 +2250,19 @@ enum RegionDiagnosticsReader {
                   let arrDict = objects[arrIdx] as? [String: Any],
                   let nsObjs = arrDict["NS.objects"] as? [Any] else { return [] }
             return nsObjs.compactMap { elem -> String? in
-                guard let estIdx = extractUID(elem), estIdx > 0, estIdx < objects.count,
-                      let est = objects[estIdx] as? [String: Any],
+                guard let entryIdx = extractUID(elem), entryIdx > 0, entryIdx < objects.count else { return nil }
+                if let code = objects[entryIdx] as? String { return code }
+                guard let est = objects[entryIdx] as? [String: Any],
                       let ccIdx = extractUID(est["CountryCode"]), ccIdx > 0, ccIdx < objects.count,
                       let cc = objects[ccIdx] as? String else { return nil }
                 return cc
             }
         }
+        // macOS 15 keeps plain codes in LocalCountryCodesWiFiAPs; the estimate-style name is kept for other versions.
+        let wifiCodes = readList("LocalCountryCodesWiFiAPs")
         return (
             combined: readList("CombinedEstimate"),
-            wifi: readList("LocalCountryEstimatesWiFiAPs"),
+            wifi: wifiCodes.isEmpty ? readList("LocalCountryEstimatesWiFiAPs") : wifiCodes,
             geoIP: readList("LocalCountryEstimatesGeoIP")
         )
     }
@@ -1712,14 +2277,15 @@ enum RegionDiagnosticsReader {
 
     static func inspectActiveTileGroup(data: Data?) -> ActiveTileGroupStatus {
         guard let data, !data.isEmpty else { return .missing }
-        let hasCN = data.range(of: Data("gspe19-cn-ssl".utf8)) != nil
+        let hasCNHost = data.range(of: Data("gspe19-cn-ssl".utf8)) != nil
             || data.range(of: Data("gspe21-cn-ssl".utf8)) != nil
-            || data.range(of: Data("autonavi".utf8)) != nil
-        if hasCN { return .chinaAutoNavi }
+        if hasCNHost { return .chinaAutoNavi }
         let hasIntl = data.range(of: Data("gspe19-ssl.ls.apple.com".utf8)) != nil
             || data.range(of: Data("gspe35-ssl.ls.apple.com".utf8)) != nil
             || data.range(of: Data("gspe79-ssl.ls.apple.com".utf8)) != nil
         if hasIntl { return .international }
+        // International manifests list autonavi as a reverse-geocoding provider, so the name only counts without their hosts.
+        if data.range(of: Data("autonavi".utf8)) != nil { return .chinaAutoNavi }
         return .unknown(sizeBytes: data.count)
     }
 
@@ -1740,6 +2306,8 @@ enum RegionDiagnosticsReader {
             reasons.append("Apple 出口 IP（pep/gcc）当前仍为 CN，系统仍会优先走国内线路。")
         } else if probes.pepGcc == nil {
             reasons.append("未能连上 Apple 出口检测（gspe1-ssl.ls.apple.com）。")
+        } else if let exit = probes.pepGcc, exit.uppercased() != target {
+            reasons.append("Apple 看到的网络出口在 \(exit.uppercased())，目标国家是 \(target)：App 和网站可能发现 IP 与定位不在同一国家，建议把 VPN 换到 \(target)。")
         }
         if probes.mapsTileReachable == false {
             reasons.append("无法连通国际版苹果地图服务器（gspe19-ssl.ls.apple.com），锁定海外国家码后苹果地图可能出现黑格。")
@@ -1750,9 +2318,46 @@ enum RegionDiagnosticsReader {
         return reasons.isEmpty ? .safe : .risky(reasons: reasons)
     }
 
+    /// Shown in the final confirmation: warnings the user chose to ignore must not read as a passed check.
+    static func preflightSummary(targetCountry: String, probes: NetworkProbeResults) -> String {
+        switch assessPreflight(targetCountry: targetCountry, probes: probes) {
+        case .safe:
+            return "✓ 网络预检通过（Apple 出口：\(probes.pepGcc ?? "未知")，国际地图连通）"
+        case .risky(let reasons):
+            return "⚠ 网络预检有未解决的问题：\n" + reasons.map { "• \($0)" }.joined(separator: "\n")
+        }
+    }
+
+    /// True when the network is fine for Apple Maps and only the exit country differs from the target.
+    static func isExitMismatchOnly(targetCountry: String, probes: NetworkProbeResults) -> Bool {
+        guard let exit = probes.pepGcc?.uppercased(), exit != "CN", exit != targetCountry.uppercased(),
+              case .risky(let reasons) = assessPreflight(targetCountry: targetCountry, probes: probes) else { return false }
+        return reasons.count == 1
+    }
+
+    /// A nearby Wi-Fi can still say CN while the combined result does not, and may flip it later.
+    static func countrydReportsChina(_ snapshot: RegionDiagnosticsSnapshot) -> Bool {
+        snapshot.countrydPresent && (snapshot.countrydCombined + snapshot.countrydWiFi).contains("CN")
+    }
+
+    static func countrydSummary(_ snapshot: RegionDiagnosticsSnapshot) -> String {
+        func list(_ codes: [String]) -> String { codes.isEmpty ? "无" : codes.joined(separator: ",") }
+        // Newer systems have no GeoIP entry, so "none" would look like a failed check.
+        let geoIP = snapshot.countrydGeoIP.isEmpty ? "" : " · GeoIP：\(list(snapshot.countrydGeoIP))"
+        return "综合：\(list(snapshot.countrydCombined)) · Wi-Fi：\(list(snapshot.countrydWiFi))\(geoIP) · \(snapshot.countrydLocked ? "已锁定 (uchg)" : "未锁定")"
+    }
+
+    enum RegionAction: Equatable { case restore, openSettings, switchRegion }
+
+    /// Used for both the button title and the click, so the two cannot disagree.
+    static func regionAction(region: String, hasBackup: Bool) -> RegionAction {
+        if hasBackup { return .restore }
+        return newsSupportedRegions.contains(region) ? .openSettings : .switchRegion
+    }
+
     static func localIssueCount(for snapshot: RegionDiagnosticsSnapshot) -> Int {
         var count = 0
-        if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") { count += 1 }
+        if countrydReportsChina(snapshot) { count += 1 }
         if snapshot.proxyMode == .systemProxyOnly { count += 1 }
         if snapshot.geoServicesCountryCode == "CN" || snapshot.tileGroupStatus == .chinaAutoNavi { count += 1 }
         if snapshot.countrydLocked && snapshot.tileGroupStatus == .missing { count += 1 }
@@ -1774,8 +2379,10 @@ enum RegionDiagnosticsReader {
             issues.append("• 检测到同时开启了 TUN 与系统 HTTP 代理：如果你用的是 Surge，社区实测建议只保留「增强模式」并关闭「设为系统代理」，否则 PCC 私有云中继可能异常。")
         }
         if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") {
-            let wifiHint = snapshot.countrydWiFi.contains("CN") ? "（周围 Wi-Fi 广播的 CN 信号覆盖了 GeoIP）" : ""
-            issues.append("• countryd 综合国家码仍为 CN\(wifiHint)：请保持主面板「海外地区同步 (Beta)」开启并应用 + 重启 Mac。")
+            let wifiHint = snapshot.countrydWiFi.contains("CN") ? "（来自附近 Wi-Fi 路由器广播的国家码，换 VPN 节点不会改变它）" : ""
+            issues.append("• countryd 综合国家码仍为 CN\(wifiHint)：请保持主面板「海外地区同步」开启并重新应用。")
+        } else if countrydReportsChina(snapshot) {
+            issues.append("• 附近 Wi-Fi 路由器仍在广播 CN，综合国家码以后可能被改成 CN：请保持「海外地区同步」开启并重新应用。")
         }
         if snapshot.pepGcc == "CN" {
             issues.append("• Apple 出口 IP（pep/gcc）为 CN：请点击下方「复制代理规则」把 Apple 地图与 AI 域名加入代理。")
@@ -1885,9 +2492,9 @@ enum RegionDiagnosticsReader {
         - MacGPS 配置：海外地区同步=\(syncState) | 目标国家偏好=\(targetDesc) | 上次操作=\(lastActionDesc)
 
         ## 3. MacGPS 涉及的系统路径参考（请勿猜测）
-        - 系统定位偏好：`/var/db/locationd/Library/Preferences/ByHost/com.apple.locationd.*.plist` 与 `/var/db/locationd/Library/Preferences/com.apple.locationd.plist`（6 个 `LocationSimulation*` 键）
+        - 系统定位偏好：`/var/db/locationd/Library/Preferences/ByHost/com.apple.locationd.*.plist` 与 `/var/db/locationd/Library/Preferences/com.apple.locationd.plist`（两处均使用 `SimulatedLocationLatitude`、`SimulatedLocationLongitude`、`SimulatedLocationAccuracy` 键）
         - 系统国家码缓存：`/private/var/db/com.apple.countryd/countryCodeCache.plist`（开启海外同步后会用 `chflags uchg` 锁定，防止周边 Wi-Fi 广播的 CN 覆盖）
-        - **MacGPS 原始备份目录**：`/var/db/mac-location-preferences-probe/`（包含 `original.json`、`countryCodeCache.orig.plist` 等恢复凭证）
+        - **MacGPS 原始备份目录**：`/var/db/mac-location-preferences-probe/`（包含 `original.json`、`countryCodeCache.original.plist` 等恢复凭证）
         - 用户级地图缓存：`~/Library/Caches/GeoServices/`（如 `DirectReadConfigStore.plist`、`ActiveTileGroup.pbd`）与用户级 `NSGlobalDomain AppleLocale`
 
         ## 4. 请按以下安全步骤帮我排查与修复
@@ -1913,6 +2520,14 @@ enum RegionDiagnosticsReader {
         """
     }
 
+    private static let countrydPath = "/private/var/db/com.apple.countryd/countryCodeCache.plist"
+
+    static func countryFile() -> (present: Bool, locked: Bool) {
+        var info = stat()
+        guard lstat(countrydPath, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return (false, false) }
+        return (true, info.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE) != 0)
+    }
+
     static func readLocalSnapshot(
         pepGcc: String?,
         mapsTileReachable: Bool? = nil,
@@ -1930,10 +2545,7 @@ enum RegionDiagnosticsReader {
         let hasSpoofKext = FileManager.default.fileExists(atPath: "/Library/Extensions/RegionSpoof.kext")
         let amfiBypass = readAMFIBypassBootArg()
 
-        let countrydPath = "/private/var/db/com.apple.countryd/countryCodeCache.plist"
-        var st = stat()
-        let present = lstat(countrydPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
-        let locked = present && (st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE)) != 0
+        let (present, locked) = countryFile()
         var combined: [String] = []
         var wifi: [String] = []
         var geoIP: [String] = []
@@ -1991,5 +2603,297 @@ enum RegionDiagnosticsReader {
         } catch {
             return false
         }
+    }
+}
+
+// MARK: - Follow Exit IP (three lookups, protection guard & cross-check)
+
+struct IPLocationResult: Equatable {
+    let point: LocationPoint
+    let countryCode: String
+    let place: String
+    let timeZoneID: String?
+    /// Without a city the coordinates are only the middle of a country or region.
+    var hasCity = true
+    /// Tells whether two services saw the same address. The address itself is never kept.
+    var exitTag: Int? = nil
+}
+
+enum IPLocationError: Error, Equatable {
+    case rateLimited
+    case unavailable
+    case malformed
+
+    var message: String {
+        switch self {
+        case .rateLimited: return "查询次数已达上限，请稍后再试，或直接在地图上选点。"
+        case .unavailable: return "暂时无法连接 IP 定位服务，请检查 VPN 与网络后重试。"
+        case .malformed: return "IP 定位服务没有返回可用的位置，请稍后重试，或直接在地图上选点。"
+        }
+    }
+}
+
+/// Independent databases: any single one is sometimes a whole city, or a whole country, off.
+enum IPLocationSource: String, CaseIterable {
+    case ipapi = "ipapi.co"
+    case ipwho = "ipwho.is"
+    case ipinfo = "ipinfo.io"
+
+    static let names = allCases.map(\.rawValue).joined(separator: "、")
+
+    var endpoint: URL {
+        switch self {
+        case .ipapi: return URL(string: "https://ipapi.co/json/")!
+        case .ipwho: return URL(string: "https://ipwho.is/")!
+        case .ipinfo: return URL(string: "https://ipinfo.io/json")!
+        }
+    }
+}
+
+enum IPLocationParser {
+    private static let maxBytes = 65_536
+
+    /// The IP address in the response is only compared between services, never stored or shown.
+    static func parse(_ source: IPLocationSource = .ipapi, status: Int?, data: Data?) -> Result<IPLocationResult, IPLocationError> {
+        if status == 429 { return .failure(.rateLimited) }
+        guard status == 200, let data else { return .failure(.unavailable) }
+        guard data.count <= maxBytes,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(.malformed) }
+        func text(_ key: String) -> String {
+            (json[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if json["error"] as? Bool == true || json["success"] as? Bool == false {
+            let reason = (text("reason") + text("message")).lowercased()
+            return .failure(reason.contains("ratelimit") || reason.contains("limit") ? .rateLimited : .unavailable)
+        }
+        let code: String, countryName: String, timeZone: String
+        var lat = (json["latitude"] as? NSNumber)?.doubleValue
+        var lon = (json["longitude"] as? NSNumber)?.doubleValue
+        switch source {
+        case .ipapi:
+            (code, countryName, timeZone) = (text("country_code").uppercased(), text("country_name"), text("timezone"))
+        case .ipwho:
+            (code, countryName) = (text("country_code").uppercased(), text("country"))
+            timeZone = (json["timezone"] as? [String: Any])?["id"] as? String ?? ""
+        case .ipinfo:
+            (code, timeZone) = (text("country").uppercased(), text("timezone"))
+            countryName = Locale(identifier: "en_US").localizedString(forRegionCode: code) ?? ""
+            let pair = text("loc").split(separator: ",", omittingEmptySubsequences: false).map { Double($0) }
+            (lat, lon) = pair.count == 2 ? (pair[0], pair[1]) : (nil, nil)
+        }
+        guard code.count == 2, code.unicodeScalars.allSatisfy({ (65...90).contains($0.value) }),
+              let lat, let lon, LocationUILogic.isValidCoordinate(lat: lat, lon: lon) else { return .failure(.malformed) }
+        var parts: [String] = []
+        for part in [text("city"), text("region"), countryName] where !part.isEmpty && !parts.contains(part) {
+            parts.append(part)
+        }
+        let place = parts.isEmpty ? code : String(parts.joined(separator: " · ").prefix(120))
+        let ip = text("ip")
+        return .success(IPLocationResult(
+            point: LocationPoint(lat: lat, lon: lon, name: "\(place)（出口 IP）"),
+            countryCode: code,
+            place: place,
+            timeZoneID: TimeZone(identifier: timeZone)?.identifier,
+            hasCity: !text("city").isEmpty,
+            // Only IPv4 is compared; one service may be reached over IPv6 and see another address of the same exit.
+            exitTag: ip.isEmpty || ip.contains(":") ? nil : ip.hashValue
+        ))
+    }
+}
+
+/// Picks the answer that the other sources support, instead of trusting whichever one is asked.
+enum IPLocationConsensus {
+    struct Choice: Equatable {
+        let location: IPLocationResult
+        let summary: String
+        let warning: String?
+        /// Places that other sources gave, when these may have seen a different exit. One of them, or the chosen one,
+        /// can then be the real address behind the VPN, so the user has to decide.
+        var others: [String] = []
+    }
+
+    static let sameCityMetres = 50_000.0
+
+    private static func distance(_ a: IPLocationResult, _ b: IPLocationResult) -> Double {
+        PostRestartCheck.distance(a.point, lat: b.point.lat, lon: b.point.lon)
+    }
+
+    /// The results somewhere else than `chosen`. Empty when all sources are known to have seen the same exit,
+    /// because then only their databases differ.
+    private static func otherPlaces(_ found: [IPLocationResult], than chosen: IPLocationResult) -> [String] {
+        let exits = found.map(\.exitTag)
+        guard exits.contains(nil) || Set(exits).count > 1 else { return [] }
+        return found.filter {
+            $0.countryCode != chosen.countryCode || ($0.hasCity && chosen.hasCity && distance($0, chosen) > sameCityMetres)
+        }.reduce(into: []) { list, item in
+            let text = "\(item.countryCode)（\(item.place)）"
+            if !list.contains(text) { list.append(text) }
+        }
+    }
+
+    static func choose(_ results: [Result<IPLocationResult, IPLocationError>], appleCountry: String?) -> Result<Choice, IPLocationError> {
+        let found = results.compactMap { try? $0.get() }
+        guard !found.isEmpty else {
+            let errors = results.compactMap { result -> IPLocationError? in if case .failure(let error) = result { return error } else { return nil } }
+            return .failure(errors.contains(.rateLimited) ? .rateLimited : errors.contains(.malformed) ? .malformed : .unavailable)
+        }
+        var warnings: [String] = []
+        if Set(found.compactMap(\.exitTag)).count > 1 { warnings.append("不同网站看到的出口 IP 不同，VPN 可能对它们使用了不同线路") }
+
+        // The country first: most votes. Apple's own answer decides a tie, then an answer that also knows the city.
+        let votes = Dictionary(grouping: found, by: \.countryCode).mapValues(\.count)
+        let most = votes.values.max() ?? 0
+        let leading = found.map(\.countryCode).filter { votes[$0] == most }
+        let country = leading.first { $0 == appleCountry }
+            ?? found.first { $0.hasCity && leading.contains($0.countryCode) }?.countryCode ?? leading[0]
+        if votes.count > 1 { warnings.append("各来源显示的国家不同") }
+
+        let inCountry = found.filter { $0.countryCode == country }
+        let cities = inCountry.filter(\.hasCity)
+        guard !cities.isEmpty else {
+            warnings.append("只查到国家或地区，坐标只是大致中心，请在地图上另选位置")
+            return .success(Choice(location: inCountry[0], summary: "没有来源能确定城市。", warning: warnings.joined(separator: "；"),
+                                   others: otherPlaces(found, than: inCountry[0])))
+        }
+        func supporters(_ item: IPLocationResult) -> [IPLocationResult] { cities.filter { distance(item, $0) <= sameCityMetres } }
+        // Most supporters, then closest to them; on a full tie the first source stays.
+        var best = cities[0]
+        for item in cities.dropFirst() {
+            let (new, old) = (supporters(item), supporters(best))
+            let (newSum, oldSum) = (new.map { distance(item, $0) }.reduce(0, +), old.map { distance(best, $0) }.reduce(0, +))
+            if new.count > old.count || (new.count == old.count && newSum < oldSum - 1) { best = item }
+        }
+        let agreeing = supporters(best).count
+        let summary: String
+        if cities.count == 1 {
+            summary = "只有一个来源给出了城市。"
+            warnings.append("城市没有其他来源可以核对")
+        } else if agreeing == 1 {
+            summary = "\(cities.count) 个来源给出的城市各不相同。"
+            warnings.append("各来源的城市不一致，这个位置可能不准")
+        } else {
+            summary = agreeing == cities.count ? "\(agreeing) 个来源都指向这一带。" : "\(cities.count) 个来源中有 \(agreeing) 个指向这一带。"
+        }
+        return .success(Choice(location: best, summary: summary, warning: warnings.isEmpty ? nil : warnings.joined(separator: "；"),
+                               others: otherPlaces(found, than: best)))
+    }
+}
+
+enum IPFollowPolicy {
+    enum Assessment: Equatable {
+        case ready(note: String?)
+        case connectionDropped
+        case countryConflict(apple: String)
+    }
+
+    /// Without a VPN or proxy the exit IP reveals the user's real city, so the lookup must not start silently.
+    static func isProtected(_ mode: ProxyModeKind) -> Bool { mode != .directOrRouter }
+
+    private static func usesTunnel(_ mode: ProxyModeKind) -> Bool { mode == .tunActive || mode == .tunAndSystemProxy }
+
+    static func assess(before: ProxyModeKind, after: ProxyModeKind, countryCode: String, appleCountryCode: String?) -> Assessment {
+        if (usesTunnel(before) && !usesTunnel(after)) || (isProtected(before) && !isProtected(after)) {
+            return .connectionDropped
+        }
+        if let apple = appleCountryCode, apple != countryCode { return .countryConflict(apple: apple) }
+        var notes: [String] = []
+        if appleCountryCode == nil { notes.append("苹果出口检测未返回结果，国家未经核对") }
+        if after == .systemProxyOnly { notes.append("当前只有系统代理，部分 App 可能绕过代理") }
+        return .ready(note: notes.isEmpty ? nil : notes.joined(separator: "；"))
+    }
+}
+
+// MARK: - App updates (GitHub releases)
+
+/// Semantic version ordering: 1.4.0-beta.7 < 1.4.0-beta.10 < 1.4.0.
+struct AppVersion: Comparable {
+    let numbers: [Int]
+    let prerelease: [String]
+
+    init?(_ text: String) {
+        var body = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if body.first == "v" || body.first == "V" { body = body.dropFirst() }
+        body = body.prefix { $0 != "+" }
+        let halves = body.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let parts = halves[0].split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { part in part.allSatisfy { $0.isASCII && $0.isNumber } ? Int(part) : nil }
+        guard (1...3).contains(parts.count), numbers.count == parts.count else { return nil }
+        self.numbers = numbers + Array(repeating: 0, count: 3 - numbers.count)
+        prerelease = halves.count == 2 ? halves[1].split(separator: ".").map(String.init) : []
+        if halves.count == 2 && prerelease.isEmpty { return nil }
+    }
+
+    static func < (a: AppVersion, b: AppVersion) -> Bool {
+        if a.numbers != b.numbers { return a.numbers.lexicographicallyPrecedes(b.numbers) }
+        if a.prerelease.isEmpty || b.prerelease.isEmpty { return !a.prerelease.isEmpty && b.prerelease.isEmpty }
+        for (x, y) in zip(a.prerelease, b.prerelease) where x != y {
+            switch (Int(x), Int(y)) {
+            case let (m?, n?): if m != n { return m < n }
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return x < y
+            }
+        }
+        return a.prerelease.count < b.prerelease.count
+    }
+}
+
+struct AppRelease: Equatable {
+    struct Package: Equatable {
+        let url: URL
+        let size: Int
+        let sha256: String
+    }
+
+    let version: String
+    let pageURL: URL
+    /// Nil when the release has no package that can be verified; it then has to be downloaded by hand.
+    let package: Package?
+}
+
+enum ReleaseFeed {
+    static let repository = "SienFeng/macgps"
+    static let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=30")!
+    static let pageURL = URL(string: "https://github.com/\(repository)/releases")!
+    private static let maximumSize = 200_000_000
+
+    enum Outcome: Equatable {
+        case noRelease
+        case upToDate
+        case available(AppRelease)
+        case failed(String)
+    }
+
+    /// Test versions are offered only to people who already run one.
+    static func evaluate(data: Data?, status: Int?, current: String) -> Outcome {
+        guard let status else { return .failed("无法连接 GitHub，请检查网络或 VPN。") }
+        if status == 403 || status == 429 { return .failed("GitHub 暂时限制了查询次数，请稍后再试。") }
+        guard status == 200, let data, let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let installed = AppVersion(current) else { return .failed("无法读取 GitHub 发布信息。") }
+        let releases = list.compactMap { entry -> (AppVersion, [String: Any])? in
+            guard entry["draft"] as? Bool == false, let tag = entry["tag_name"] as? String, let version = AppVersion(tag) else { return nil }
+            let isTest = entry["prerelease"] as? Bool != false || !version.prerelease.isEmpty
+            return isTest && installed.prerelease.isEmpty ? nil : (version, entry)
+        }
+        guard let (version, entry) = releases.max(by: { $0.0 < $1.0 }) else { return .noRelease }
+        guard installed < version, let tag = entry["tag_name"] as? String else { return .upToDate }
+        let name = tag.first == "v" || tag.first == "V" ? String(tag.dropFirst()) : tag
+        let page = (entry["html_url"] as? String).flatMap(URL.init(string:)).flatMap { isOurs($0, under: "releases/tag/") ? $0 : nil }
+        return .available(AppRelease(version: name, pageURL: page ?? pageURL, package: package(in: entry["assets"])))
+    }
+
+    private static func isOurs(_ url: URL, under path: String) -> Bool {
+        url.scheme == "https" && url.host == "github.com" && url.user == nil && url.port == nil
+            && url.path.hasPrefix("/\(repository)/\(path)") && !url.path.contains("..")
+    }
+
+    private static func package(in assets: Any?) -> AppRelease.Package? {
+        let zips = (assets as? [[String: Any]] ?? []).filter { ($0["name"] as? String)?.lowercased().hasSuffix(".zip") == true }
+        guard zips.count == 1, let zip = zips.first, zip["state"] as? String == "uploaded",
+              let size = zip["size"] as? Int, (1...maximumSize).contains(size),
+              let digest = zip["digest"] as? String, digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              let url = (zip["browser_download_url"] as? String).flatMap(URL.init(string:)),
+              isOurs(url, under: "releases/download/") else { return nil }
+        return AppRelease.Package(url: url, size: size, sha256: String(digest.dropFirst("sha256:".count)))
     }
 }
